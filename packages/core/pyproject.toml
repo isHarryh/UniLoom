@@ -8,6 +8,8 @@ version = "1.0.0"
 description = "Headless core engine, data models, storage, and services for UniLoom"
 requires-python = ">=3.12,<4"
 dependencies = [
+    "Pillow>=13.0,<13.1",
+    "UnityPy>=1.25,<1.26",
     "aiosqlite>=0.22,<0.23",
     "loguru>=0.8,<0.9",
     "pydantic>=2.14,<2.15",
