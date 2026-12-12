@@ -1,0 +1,5 @@
+* text=auto eol=lf
+
+# AssetBundles
+*.ab binary
+*.unity3d binary
