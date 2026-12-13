@@ -42,7 +42,7 @@ async def collect_job_sse(client: AsyncClient, job_id: str) -> list[tuple[str, d
 @pytest_asyncio.fixture
 async def server_app() -> AsyncIterator[FastAPI]:
     """Provides a FastAPI app instance with its lifespan cleanly initialized."""
-    app = create_app(discover_plugins=False)
+    app = create_app(discover_plugins=False, mount_frontend=False)
     async with app.router.lifespan_context(app):
         yield app
 

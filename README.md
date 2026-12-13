@@ -37,6 +37,7 @@
 
 - [x] 搭建基础设施和最小可运行的 Web API 系统
 - [x] 落地容器解析、原生对象与依赖图、逻辑资产存储、插件协议及内核内置的标准 Unity 解包/预览/导出闭环
+- [x] 搭建 Web GUI 前端底座、离线 OpenAPI 契约同步、FastAPI 静态托管与工作区管理最小闭环
 
 ## 免责声明 <sub>Disclaimer</sub>
 
@@ -46,22 +47,37 @@ UniLoom 本体仅提供通用资产解析之基础设施，不包含任何受版
 
 本项目后端基于 Python 3.12+ 与 [FastAPI](https://fastapi.tiangolo.com/) 构建，采用 [uv](https://docs.astral.sh/uv/#installation) Workspace 管理多包依赖。
 
-当前仓库处于早期开发阶段，暂未提供图形界面。开发者可通过以下命令初始化环境并启动本地接口服务：
+本项目 Web GUI 前端位于 `apps/web`，基于 Vue 3 构建，采用 [pnpm](https://pnpm.io/) 管理依赖。
+
+通过以下命令初始化环境、构建前端并启动本地服务（追加 `--open` 以自动打开浏览器）：
 
 ```bash
 uv sync
-uv run uniloom-server
+pnpm --dir apps/web install
+pnpm --dir apps/web build
+uv run uniloom-server --open
 ```
 
-服务默认监听 `http://127.0.0.1:7999`，启动后可访问 `/docs` 查看交互式 OpenAPI 文档。
+服务默认监听 `http://127.0.0.1:7999`，若已构建 `apps/web/dist` 则直接托管 Web 工作台，未构建时自动降级为纯 API 模式，访问 `/docs` 可查看交互式 OpenAPI 文档。
 
-或使用以下命令运行检查和测试：
+此外，开发期也可分别启动后端与前端热重载服务，分别运行下面两行命令：
+
+```bash
+uv run uniloom-server
+pnpm --dir apps/web dev
+```
+
+后端接口变更后，可通过离线脚本重新同步前端 TypeScript 契约，并运行前后端检查与测试：
 
 ```bash
 uv run ruff check --fix
 uv run ruff format
 uv run pyright
 uv run pytest
+
+pnpm --dir apps/web run generate:api
+pnpm --dir apps/web run lint
+pnpm --dir apps/web run build
 ```
 
 ## 许可证 <sub>Licensing</sub>
