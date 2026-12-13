@@ -1,0 +1,391 @@
+# Copyright (c) 2024-2026, Harry Huang
+# @ BSD 3-Clause License
+"""Lazy UnityFS container parser, text/MIME helpers, and technical PPtr dependency extractor."""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+import UnityPy
+from loguru import logger
+from UnityPy.helpers.TypeTreeNode import TypeTreeNode
+
+from uniloom_core.models.assets import ContainerStatus, ContainerType
+from uniloom_core.plugins.protocols import (
+    ParsedContainerResult,
+    ParsedDependencyData,
+    ParsedObjectData,
+)
+
+_UNITY_MAGICS = (b"UnityFS\x00", b"UnityWeb\x00", b"UnityRaw\x00")
+_RAW_UTF8_SAMPLE_BYTES = 65536
+_BINARY_CONTROL_RE = re.compile(rb"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_PREFIX_META_SPECS: dict[str, tuple[tuple[str, str], ...]] = {
+    "Texture2D": (
+        ("m_Width", "width"),
+        ("m_Height", "height"),
+        ("m_TextureFormat", "texture_format"),
+    ),
+    "AudioClip": (
+        ("m_Channels", "channels"),
+        ("m_Frequency", "frequency"),
+        ("m_Length", "length"),
+        ("m_CompressionFormat", "compression_format"),
+    ),
+}
+
+
+def is_unity_container(data: bytes) -> bool:
+    """Returns True if the payload starts with a standard Unity archive header."""
+    return data.startswith(_UNITY_MAGICS)
+
+
+def normalize_cab_name(raw_name: str | None) -> str:
+    """Normalizes a Unity SerializedFile / external CAB identifier to lowercase basename."""
+    if not raw_name:
+        return ""
+    return raw_name.replace("\\", "/").rsplit("/", 1)[-1].lower()
+
+
+def decode_text_bytes(raw_script: Any) -> bytes:
+    """Recovers exact raw bytes from UnityPy `TextAsset.m_Script` using `surrogateescape`."""
+    if isinstance(raw_script, bytes):
+        return raw_script
+    if isinstance(raw_script, str):
+        return raw_script.encode("utf-8", "surrogateescape")
+    return b""
+
+
+def _decode_utf8_prefix(data: bytes, *, is_truncated: bool = False) -> str | None:
+    sample = data[:_RAW_UTF8_SAMPLE_BYTES]
+    if _BINARY_CONTROL_RE.search(sample):
+        return None
+    # Trim up to 3 trailing continuation/lead bytes when slicing mid-character.
+    if is_truncated or len(data) > _RAW_UTF8_SAMPLE_BYTES:
+        for trim in range(4):
+            chunk = sample[: len(sample) - trim] if trim else sample
+            try:
+                return chunk.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+        return None
+    try:
+        return sample.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def infer_text_mime(raw_bytes: bytes, ext_hint: str, *, is_truncated: bool = False) -> tuple[str, str, bool]:
+    """Classifies text vs binary bytes and returns `(mime_type, extension, is_utf8)`."""
+    text = _decode_utf8_prefix(raw_bytes, is_truncated=is_truncated)
+    if text is None:
+        return "application/octet-stream", ext_hint or ".bytes", False
+
+    if ext_hint == ".json":
+        return "application/json", ".json", True
+    if not is_truncated and len(raw_bytes) <= _RAW_UTF8_SAMPLE_BYTES:
+        stripped = text.lstrip()
+        if stripped.startswith(("{", "[")):
+            try:
+                json.loads(text)
+            except json.JSONDecodeError:
+                pass
+            else:
+                return "application/json", ".json", True
+    return "text/plain; charset=utf-8", ext_hint or ".txt", True
+
+
+def _extract_pptr_edges(
+    node: Any,
+    *,
+    source_cab: str,
+    source_path_id: int,
+    externals: list[str],
+    out: set[tuple[str, int, str]],
+    relation: str = "pptr",
+) -> None:
+    if isinstance(node, dict):
+        if "m_FileID" in node and "m_PathID" in node and len(node) <= 3:
+            raw_file_id = node.get("m_FileID")
+            raw_path_id = node.get("m_PathID")
+            if isinstance(raw_file_id, int) and isinstance(raw_path_id, int) and raw_path_id != 0:
+                if raw_file_id == 0:
+                    target_cab = source_cab
+                elif 1 <= raw_file_id <= len(externals):
+                    target_cab = externals[raw_file_id - 1]
+                else:
+                    target_cab = ""
+                if target_cab and not (target_cab == source_cab and raw_path_id == source_path_id):
+                    out.add((target_cab, raw_path_id, relation))
+            return
+
+        for key, value in node.items():
+            child_relation = key if isinstance(key, str) and key.startswith("m_") else relation
+            _extract_pptr_edges(
+                value,
+                source_cab=source_cab,
+                source_path_id=source_path_id,
+                externals=externals,
+                out=out,
+                relation=child_relation,
+            )
+    elif isinstance(node, (list, tuple)):
+        for item in node:
+            _extract_pptr_edges(
+                item,
+                source_cab=source_cab,
+                source_path_id=source_path_id,
+                externals=externals,
+                out=out,
+                relation=relation,
+            )
+
+
+def _build_container_path_map(env: UnityPy.Environment) -> dict[tuple[str, int], str]:
+    mapping: dict[tuple[str, int], str] = {}
+    for container_path, pptr in env.container.items():
+        if pptr.m_FileID != 0:
+            continue
+        assets_file = pptr.assetsfile
+        cab_name = normalize_cab_name(assets_file.name if assets_file is not None else None)
+        if cab_name:
+            mapping[(cab_name, int(pptr.m_PathID))] = str(container_path)
+    return mapping
+
+
+def _text_metadata(sample_bytes: bytes, container_path: str | None, *, total_bytes: int) -> dict[str, Any]:
+    ext_hint = Path(container_path or "").suffix.lower()
+    mime, ext, is_utf8 = infer_text_mime(
+        sample_bytes,
+        ext_hint,
+        is_truncated=total_bytes > _RAW_UTF8_SAMPLE_BYTES,
+    )
+    return {"script_bytes": total_bytes, "is_utf8": is_utf8, "mime_type": mime, "extension": ext}
+
+
+def _safe_read_typetree(reader: Any, vpath: str, class_name: str, path_id: int) -> dict[str, Any] | None:
+    try:
+        raw_tree = reader.read_typetree()
+        return raw_tree if isinstance(raw_tree, dict) else None
+    except Exception as exc:
+        logger.debug("Skipping typetree for '{}' ({} {}): {}", vpath, class_name, path_id, exc)
+        return None
+
+
+def _read_typetree_prefix(reader: Any, node: TypeTreeNode, field_names: frozenset[str]) -> dict[str, Any] | None:
+    children = node.m_Children
+    matched_indices = [idx for idx, child in enumerate(children) if child.m_Name in field_names]
+    if not matched_indices:
+        return None
+    prefix = TypeTreeNode(
+        node.m_Level,
+        node.m_Type,
+        node.m_Name,
+        node.m_ByteSize,
+        node.m_Version,
+        children[: max(matched_indices) + 1],
+    )
+    raw = reader.parse_as_dict(prefix, check_read=False)
+    return raw if isinstance(raw, dict) else None
+
+
+def _read_text_asset_head(
+    reader: Any,
+    node: TypeTreeNode,
+    container_path: str | None,
+) -> tuple[str | None, dict[str, Any]] | None:
+    if [c.m_Name for c in node.m_Children[:2]] != ["m_Name", "m_Script"]:
+        return None
+    try:
+        reader.reset()
+        bin_reader = reader.reader
+        obj_name = bin_reader.read_aligned_string()
+        script_len = int(bin_reader.read_int())
+        if script_len < 0 or script_len > reader.byte_size:
+            return None
+        sample = bin_reader.read_bytes(min(script_len, _RAW_UTF8_SAMPLE_BYTES))
+    except Exception:
+        return None
+    return (obj_name or None), _text_metadata(sample, container_path, total_bytes=script_len)
+
+
+def _parse_raw_file(vpath: str, data: bytes) -> ParsedContainerResult:
+    name = Path(vpath).name or "file"
+    ext_hint = Path(vpath).suffix.lower()
+    mime, ext, is_utf8 = infer_text_mime(data, ext_hint)
+
+    obj = ParsedObjectData(
+        cab_name="",
+        path_id=1,
+        class_name="RawFile",
+        name=name,
+        container_path=vpath,
+        byte_size=len(data),
+        metadata={"is_utf8": is_utf8, "extension": ext, "mime_type": mime},
+    )
+    return ParsedContainerResult(
+        container_type=ContainerType.RAW_FILE,
+        status=ContainerStatus.OK,
+        metadata={"byte_size": len(data)},
+        objects=[obj],
+        dependencies=[],
+    )
+
+
+def parse_unity_or_raw_container(vpath: str, data: bytes) -> ParsedContainerResult:
+    """Parses a UnityFS bundle lazily or falls back to a raw file container for non-Unity inputs."""
+    if not is_unity_container(data):
+        return _parse_raw_file(vpath, data)
+
+    try:
+        env = UnityPy.load(data)
+        readers = list(env.objects)
+    except Exception as exc:
+        return ParsedContainerResult(
+            container_type=ContainerType.UNITY_AB,
+            status=ContainerStatus.FAILED,
+            error_message=f"{type(exc).__name__}: {exc}",
+        )
+
+    if not readers and not env.assets:
+        return ParsedContainerResult(
+            container_type=ContainerType.UNITY_AB,
+            status=ContainerStatus.FAILED,
+            error_message="Truncated or empty Unity container",
+        )
+
+    container_paths = _build_container_path_map(env)
+    unity_versions: set[str] = set()
+    cab_names: set[str] = set()
+    externals_cache: dict[int, list[str]] = {}
+    parsed_objects: list[ParsedObjectData] = []
+    parsed_deps: list[ParsedDependencyData] = []
+    seen_object_keys: set[tuple[str, int]] = set()
+
+    for reader in readers:
+        if reader.byte_size == 0:
+            continue
+
+        assets_file = reader.assets_file
+        cab_name = normalize_cab_name(assets_file.name if assets_file is not None else None)
+        if cab_name:
+            cab_names.add(cab_name)
+
+        if assets_file is not None and assets_file.unity_version:
+            unity_versions.add(str(assets_file.unity_version))
+
+        path_id = int(reader.path_id)
+        if (cab_name, path_id) in seen_object_keys:
+            continue
+        seen_object_keys.add((cab_name, path_id))
+
+        class_name = reader.type.name
+        cpath = container_paths.get((cab_name, path_id))
+
+        node: TypeTreeNode | None = None
+        try:
+            node = reader._get_typetree_node()
+        except Exception as exc:
+            logger.debug("Skipping typetree node for '{}' ({} {}): {}", vpath, class_name, path_id, exc)
+
+        tree: dict[str, Any] | None = None
+        tree_name: Any = None
+        metadata: dict[str, Any] = {}
+
+        if class_name == "TextAsset" and node is not None:
+            text_head = _read_text_asset_head(reader, node, cpath)
+            if text_head is not None:
+                tree_name, metadata = text_head
+            else:
+                tree = _safe_read_typetree(reader, vpath, class_name, path_id)
+                if tree is not None:
+                    tree_name = tree.get("m_Name")
+                    raw_script = tree.get("m_Script")
+                    if isinstance(raw_script, (str, bytes)):
+                        raw_bytes = decode_text_bytes(raw_script)
+                        metadata = _text_metadata(raw_bytes, cpath, total_bytes=len(raw_bytes))
+        elif class_name in _PREFIX_META_SPECS and node is not None:
+            specs = _PREFIX_META_SPECS[class_name]
+            fields = frozenset({"m_Name", *(src for src, _ in specs)})
+            try:
+                prefix_tree = _read_typetree_prefix(reader, node, fields)
+            except Exception as exc:
+                logger.debug("Skipping prefix typetree for '{}' ({} {}): {}", vpath, class_name, path_id, exc)
+                prefix_tree = None
+            if prefix_tree is not None:
+                tree_name = prefix_tree.get("m_Name")
+                metadata = {dst: prefix_tree[src] for src, dst in specs if src in prefix_tree}
+        elif node is not None and any("PPtr" in child.m_Type for child in node.traverse()):
+            tree = _safe_read_typetree(reader, vpath, class_name, path_id)
+            if tree is not None:
+                tree_name = tree.get("m_Name")
+
+        if isinstance(tree_name, str) and tree_name:
+            obj_name = tree_name
+        else:
+            peeked = ""
+            try:
+                peeked = reader.peek_name() or ""
+            except Exception as exc:
+                logger.debug("Skipping peek_name for '{}' ({} {}): {}", vpath, class_name, path_id, exc)
+            if peeked:
+                obj_name = peeked
+            elif cpath:
+                obj_name = Path(cpath).stem
+            else:
+                obj_name = f"{class_name}_{path_id}"
+
+        parsed_objects.append(
+            ParsedObjectData(
+                cab_name=cab_name,
+                path_id=path_id,
+                class_name=class_name,
+                name=obj_name,
+                container_path=cpath,
+                byte_size=int(reader.byte_size),
+                metadata=metadata,
+            )
+        )
+
+        if tree is not None and assets_file is not None:
+            af_key = id(assets_file)
+            externals = externals_cache.get(af_key)
+            if externals is None:
+                externals = [normalize_cab_name(ext.path) for ext in assets_file.externals]
+                externals_cache[af_key] = externals
+            edges: set[tuple[str, int, str]] = set()
+            _extract_pptr_edges(
+                tree,
+                source_cab=cab_name,
+                source_path_id=path_id,
+                externals=externals,
+                out=edges,
+            )
+            for target_cab, target_pid, relation in sorted(edges):
+                parsed_deps.append(
+                    ParsedDependencyData(
+                        source_cab_name=cab_name,
+                        source_path_id=path_id,
+                        target_cab_name=target_cab,
+                        target_path_id=target_pid,
+                        relation=relation,
+                    )
+                )
+
+    container_meta: dict[str, Any] = {
+        "cab_names": sorted(cab_names),
+        "unity_versions": sorted(unity_versions),
+    }
+    if len(unity_versions) == 1:
+        container_meta["unity_version"] = next(iter(unity_versions))
+
+    return ParsedContainerResult(
+        container_type=ContainerType.UNITY_AB,
+        status=ContainerStatus.OK,
+        metadata=container_meta,
+        objects=parsed_objects,
+        dependencies=parsed_deps,
+    )

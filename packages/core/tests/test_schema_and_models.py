@@ -1,35 +1,334 @@
 # Copyright (c) 2024-2026, Harry Huang
 # @ BSD 3-Clause License
-"""Tests for L1-L2 SQLite migrations and VFS FTS5/LIKE search."""
+"""Tests for SQLite migrations, blob hash reuse, plugin binding, and FTS5/LIKE search."""
 
+import asyncio
+from importlib import metadata
 from pathlib import Path
+from types import SimpleNamespace
 
 import aiosqlite
-from uniloom_core.models import VfsEntryType, VfsSearchField
-from uniloom_core.storage.database import VirtualFileInput, WorkspaceDatabase
+import pytest
+from uniloom_core.context import AppContext
+from uniloom_core.errors import ErrorCode, UniLoomError
+from uniloom_core.models import (
+    ContainerStatus,
+    ContainerType,
+    LogicalAssetType,
+    OpenWorkspaceInput,
+    ProbeResult,
+    ScanWorkspaceInput,
+    SetWorkspacePluginInput,
+    VfsEntryType,
+    VfsSearchField,
+)
+from uniloom_core.plugins.protocols import (
+    AssembledLogicalAsset,
+    AssembledMember,
+    ParsedContainerResult,
+    ParsedObjectData,
+)
+from uniloom_core.plugins.registry import PluginRegistry
+from uniloom_core.storage.database import LocalBlobInput, VirtualFileInput, WorkspaceDatabase
+from uniloom_core.unity import DefaultUnityHandler
 
 
-async def test_migration_is_idempotent_and_minimal(tmp_path: Path) -> None:
+class _StubPlugin(DefaultUnityHandler):
+    plugin_id = "stub-game"
+    display_name = "Stub Game"
+    version = "0.1.0"
+
+    def probe(self, workspace_root: Path, mount_roots: list[Path]) -> ProbeResult:
+        return ProbeResult(plugin_id=self.plugin_id, matched=True, score=0.9, reason="Matched stub game")
+
+
+async def test_migration_is_idempotent_and_creates_expected_tables(tmp_path: Path) -> None:
     db_path = tmp_path / ".uniloom" / "workspace.db"
     db = WorkspaceDatabase(db_path)
     await db.initialize()
-    assert await db.get_schema_versions() == [1]
+    assert await db.get_schema_versions() == [1, 2]
     await db.close()
 
     await db.initialize()
-    assert await db.get_schema_versions() == [1]
+    assert await db.get_schema_versions() == [1, 2]
     await db.close()
 
     async with (
         aiosqlite.connect(db_path) as conn,
-        conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'") as cur,
+        conn.execute("SELECT name, type FROM sqlite_master WHERE type IN ('table', 'index')") as cur,
     ):
-        tables = {str(row[0]) for row in await cur.fetchall()}
+        rows = [(str(row[0]), str(row[1])) for row in await cur.fetchall()]
 
-    assert {"schema_migrations", "blobs", "snapshots", "virtual_files", "virtual_files_fts"}.issubset(tables)
+    tables = {name for name, kind in rows if kind == "table" and not name.startswith("sqlite_") and "_fts_" not in name}
+    indexes = {name for name, kind in rows if kind == "index"}
+    assert "idx_vf_snapshot_name" not in indexes
+
+    assert tables == {
+        "schema_migrations",
+        "blobs",
+        "snapshots",
+        "virtual_files",
+        "virtual_files_fts",
+        "containers",
+        "snapshot_containers",
+        "asset_objects",
+        "asset_dependencies",
+        "logical_assets",
+        "logical_asset_members",
+        "logical_assets_fts",
+    }
 
 
-async def test_search_fts5_quotes_empty_and_like_escapes(tmp_path: Path) -> None:
+async def test_local_blobs_reuse_hash_deduplicate_objects_and_reset_on_change(tmp_path: Path) -> None:
+    db = WorkspaceDatabase(tmp_path / ".uniloom" / "workspace.db")
+    await db.initialize()
+    try:
+        await db.write_local_snapshot(
+            snapshot_id="snap-1",
+            label="S1",
+            version_tag=None,
+            metadata={},
+            blobs=[
+                LocalBlobInput(mount_id="m1", local_path="a.ab", size=100, mtime_ns=1000),
+                LocalBlobInput(mount_id="m2", local_path="b.ab", size=100, mtime_ns=2000),
+            ],
+            entries=[
+                VirtualFileInput("a.ab", "a.ab", None, VfsEntryType.FILE, 100, 0, blob_key=("m1", "a.ab")),
+                VirtualFileInput("b.ab", "b.ab", None, VfsEntryType.FILE, 100, 1, blob_key=("m2", "b.ab")),
+            ],
+        )
+
+        files = await db.list_snapshot_files_for_indexing("snap-1")
+        assert len(files) == 2
+        for item in files:
+            await db.update_blob_sha256(item.blob_id, "same-sha256-digest")
+
+        # Bind both virtual files to the same content-addressed container (built-in mode: plugin_id=None).
+        container, objs = await db.save_parsed_container(
+            content_sha256="same-sha256-digest",
+            plugin_id=None,
+            parsed=ParsedContainerResult(
+                container_type=ContainerType.UNITY_AB,
+                status=ContainerStatus.OK,
+                objects=[ParsedObjectData(cab_name="cab-1", path_id=10, class_name="Texture2D", name="shared_tex")],
+            ),
+        )
+        assert container.plugin_id is None
+        reused_container, _ = await db.save_parsed_container(
+            content_sha256="same-sha256-digest",
+            plugin_id=None,
+            parsed=ParsedContainerResult(container_type=ContainerType.UNITY_AB, status=ContainerStatus.OK),
+        )
+        assert reused_container.id == container.id
+        await db.replace_snapshot_index(
+            snapshot_id="snap-1",
+            plugin_id=None,
+            bindings=[(files[0].virtual_file_id, container.id), (files[1].virtual_file_id, container.id)],
+            logical_assets=[
+                AssembledLogicalAsset(
+                    asset_key="k1",
+                    asset_type=LogicalAssetType.IMAGE,
+                    name='img_"100%"_ok',
+                    display_path='dir/img_"100%"_ok.png',
+                    source_vpath="a.ab",
+                    preview_mime="image/png",
+                    previewable=True,
+                    members=[AssembledMember(object_id=objs[0].id)],
+                ),
+                AssembledLogicalAsset(
+                    asset_key="k2",
+                    asset_type=LogicalAssetType.MESH,
+                    name="cube_mesh",
+                    display_path="dir/cube_mesh",
+                    source_vpath="a.ab",
+                    previewable=False,
+                    members=[AssembledMember(object_id=objs[0].id)],
+                ),
+            ],
+        )
+
+        listed_objs, obj_total = await db.list_asset_objects(
+            snapshot_id="snap-1", container_id=None, class_name=None, query="", offset=0, limit=10
+        )
+        assert obj_total == 1
+        assert len(listed_objs) == 1
+        assert listed_objs[0].source_vpath == "a.ab"
+
+        # Verify logical asset search: short LIKE escapes, quoted FTS5, NUL-byte safety, and previewable filter.
+        pct_items, pct_total = await db.list_logical_assets(
+            snapshot_id="snap-1", asset_type=None, previewable=True, query="%", offset=0, limit=10
+        )
+        assert pct_total == 1
+        assert pct_items[0].asset_key == "k1"
+
+        quote_items, quote_total = await db.list_logical_assets(
+            snapshot_id="snap-1", asset_type=None, previewable=None, query='"100%"', offset=0, limit=10
+        )
+        assert quote_total == 1
+        assert quote_items[0].asset_key == "k1"
+
+        nul_items, nul_total = await db.list_logical_assets(
+            snapshot_id="snap-1", asset_type=None, previewable=None, query="abc\x00def", offset=0, limit=10
+        )
+        assert nul_total == 0
+        assert nul_items == []
+
+        non_prev, non_prev_total = await db.list_logical_assets(
+            snapshot_id="snap-1", asset_type=None, previewable=False, query="", offset=0, limit=10
+        )
+        assert non_prev_total == 1
+        assert non_prev[0].asset_key == "k2"
+
+        # Re-scanning with identical (size, mtime_ns) preserves sha256; changing mtime_ns clears it.
+        await db.write_local_snapshot(
+            snapshot_id="snap-2",
+            label="S2",
+            version_tag=None,
+            metadata={},
+            blobs=[
+                LocalBlobInput(mount_id="m1", local_path="a.ab", size=100, mtime_ns=1000),
+                LocalBlobInput(mount_id="m2", local_path="b.ab", size=100, mtime_ns=9999),
+            ],
+            entries=[
+                VirtualFileInput("a.ab", "a.ab", None, VfsEntryType.FILE, 100, 0, blob_key=("m1", "a.ab")),
+                VirtualFileInput("b.ab", "b.ab", None, VfsEntryType.FILE, 100, 1, blob_key=("m2", "b.ab")),
+            ],
+        )
+
+        files_v2 = {item.vpath: item for item in await db.list_snapshot_files_for_indexing("snap-2")}
+        assert files_v2["a.ab"].sha256 == "same-sha256-digest"
+        assert files_v2["b.ab"].sha256 is None
+    finally:
+        await db.close()
+
+
+async def test_plugin_entry_point_discovery_and_probe_ranking(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    class _RankedPlugin(DefaultUnityHandler):
+        display_name = "Ranked"
+        version = "0.1.0"
+
+        def __init__(self, pid: str, *, matched: bool, score: float, fail_probe: bool = False) -> None:
+            self.plugin_id = pid
+            self._matched = matched
+            self._score = score
+            self._fail_probe = fail_probe
+
+        def probe(self, workspace_root: Path, mount_roots: list[Path]) -> ProbeResult:
+            if self._fail_probe:
+                raise OSError("probe I/O failure")
+            return ProbeResult(plugin_id=self.plugin_id, matched=self._matched, score=self._score)
+
+    def _broken_loader() -> None:
+        raise RuntimeError("broken entry point")
+
+    fake_eps = [
+        SimpleNamespace(name="ep_broken", load=_broken_loader),
+        SimpleNamespace(name="ep_alpha", load=lambda: _RankedPlugin("alpha", matched=True, score=0.5)),
+        SimpleNamespace(name="ep_beta", load=lambda: _RankedPlugin("beta", matched=True, score=0.9)),
+        SimpleNamespace(
+            name="ep_zeta",
+            load=lambda: _RankedPlugin("zeta", matched=True, score=1.0, fail_probe=True),
+        ),
+    ]
+    monkeypatch.setattr(metadata, "entry_points", lambda *, group: fake_eps if group == "uniloom.plugins" else [])
+
+    registry = PluginRegistry()
+    discovered = registry.discover()
+    assert [p.plugin_id for p in discovered] == ["alpha", "beta", "zeta"]
+    assert [p.plugin_id for p in registry.list_plugins()] == ["alpha", "beta", "zeta"]
+
+    probes = registry.probe_all(tmp_path, [])
+    assert [p.plugin_id for p in probes] == ["beta", "alpha", "zeta"]
+    assert probes[2].matched is False
+    assert "probe I/O failure" in probes[2].reason
+
+
+async def test_plugin_registration_switch_persistence_and_job_conflict(tmp_path: Path) -> None:
+    ws_dir = tmp_path / "ws_plugin"
+    (ws_dir / "note.txt").parent.mkdir(parents=True, exist_ok=True)
+    (ws_dir / "note.txt").write_text("hello", encoding="utf-8")
+
+    async with AppContext.create(discover_plugins=False) as ctx:
+        assert ctx.plugins.list_plugins() == []
+        assert isinstance(ctx.plugin_registry.resolve_handler(None), DefaultUnityHandler)
+
+        ws = await ctx.workspaces.open_workspace(OpenWorkspaceInput(workspace_dir=str(ws_dir), mount_self=True))
+        assert ws.plugin_id is None
+        assert await ctx.plugins.probe_workspace(ws.id) == []
+
+        scan = await ctx.workspaces.start_scan_job(ws.id, ScanWorkspaceInput(label="raw"))
+        await ctx.jobs.wait_for_job(scan.job_id)
+        unindexed_snap = (await ctx.workspaces.list_snapshots(ws.id))[0]
+        assert unindexed_snap.indexed_at is None
+        assert unindexed_snap.indexed_plugin_id is None
+
+        await ctx.jobs.wait_for_job((await ctx.assets.start_index_job(ws.id)).job_id)
+        builtin_snap = (await ctx.workspaces.list_snapshots(ws.id))[0]
+        assert builtin_snap.indexed_at is not None
+        assert builtin_snap.indexed_plugin_id is None
+
+        ctx.plugin_registry.register(_StubPlugin())
+        assert [p.plugin_id for p in ctx.plugins.list_plugins()] == ["stub-game"]
+        probes = await ctx.plugins.probe_workspace(ws.id)
+        assert len(probes) == 1
+        assert probes[0].plugin_id == "stub-game"
+        assert probes[0].matched is True
+
+        with pytest.raises(UniLoomError) as missing:
+            await ctx.plugins.set_workspace_plugin(ws.id, SetWorkspacePluginInput(plugin_id="unknown-plugin"))
+        assert missing.value.code == ErrorCode.PLUGIN_NOT_FOUND
+
+        # Active workspace job blocks plugin switching with JOB_CONFLICT.
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def _blocking(_: object) -> dict[str, str]:
+            started.set()
+            await release.wait()
+            return {}
+
+        job = await ctx.jobs.submit(
+            title="Blocking",
+            runner=_blocking,
+            exclusive_keys={f"workspace:{ws.id}:pipeline"},
+        )
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        with pytest.raises(UniLoomError) as conflict:
+            await ctx.plugins.set_workspace_plugin(ws.id, SetWorkspacePluginInput(plugin_id="stub-game"))
+        assert conflict.value.code == ErrorCode.JOB_CONFLICT
+
+        release.set()
+        await ctx.jobs.wait_for_job(job.id)
+
+        switched = await ctx.plugins.set_workspace_plugin(ws.id, SetWorkspacePluginInput(plugin_id="stub-game"))
+        assert switched.plugin_id == "stub-game"
+
+        await ctx.jobs.wait_for_job((await ctx.assets.start_index_job(ws.id)).job_id)
+        plugin_snap = (await ctx.workspaces.list_snapshots(ws.id))[0]
+        assert plugin_snap.indexed_at is not None
+        assert plugin_snap.indexed_plugin_id == "stub-game"
+
+    # Reopening from disk preserves the switched plugin_id, and binding None unbinds back to built-in mode.
+    async with AppContext.create(discover_plugins=False) as fresh_ctx:
+        reopened = await fresh_ctx.workspaces.open_workspace(
+            OpenWorkspaceInput(workspace_dir=str(ws_dir), create_if_missing=False)
+        )
+        assert reopened.plugin_id == "stub-game"
+
+        unbound = await fresh_ctx.plugins.set_workspace_plugin(reopened.id, SetWorkspacePluginInput(plugin_id=None))
+        assert unbound.plugin_id is None
+
+    async with AppContext.create(discover_plugins=False) as verify_ctx:
+        reopened_default = await verify_ctx.workspaces.open_workspace(
+            OpenWorkspaceInput(workspace_dir=str(ws_dir), create_if_missing=False)
+        )
+        assert reopened_default.plugin_id is None
+
+
+async def test_search_fts5_quotes_nul_empty_and_like_escapes(tmp_path: Path) -> None:
     db = WorkspaceDatabase(tmp_path / ".uniloom" / "workspace.db")
     await db.initialize()
 
@@ -57,6 +356,11 @@ async def test_search_fts5_quotes_empty_and_like_escapes(tmp_path: Path) -> None
         )
         assert q_total == 1
         assert q_items[0].name == 'quote"name.ab'
+
+        _, nul_total = await db.search_vfs_entries(
+            snapshot_id="snap-q", query="abc\x00def", field=VfsSearchField.NAME, offset=0, limit=10
+        )
+        assert nul_total == 0
 
         pct_items, pct_total = await db.search_vfs_entries(
             snapshot_id="snap-q", query="%", field=VfsSearchField.NAME, offset=0, limit=10

@@ -1,8 +1,9 @@
 # Copyright (c) 2024-2026, Harry Huang
 # @ BSD 3-Clause License
-"""Pydantic v2 models for L2 VFS browsing, tree expansion, and search."""
+"""Pydantic v2 models for VFS browsing, tree expansion, and search."""
 
 from enum import StrEnum
+from typing import Self
 
 from pydantic import BaseModel, Field
 
@@ -17,6 +18,17 @@ class PaginatedResult[T](BaseModel):
     offset: int
     limit: int
     has_more: bool
+
+    @classmethod
+    def from_page(cls, items: list[T], *, total: int, offset: int, limit: int) -> Self:
+        """Builds a paginated response with computed `has_more`."""
+        return cls(
+            items=items,
+            total=total,
+            offset=offset,
+            limit=limit,
+            has_more=(offset + len(items)) < total,
+        )
 
 
 class VfsNodeItem(BaseModel):

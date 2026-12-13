@@ -32,7 +32,7 @@ async def test_embedded_workspace_persistence_and_vfs(tmp_path: Path) -> None:
     _write_bytes(repo_dir / "readme.txt", b"Ciallo~")
     _write_bytes(repo_dir / ".DS_Store", b"ignored")
 
-    async with AppContext.create() as ctx:
+    async with AppContext.create(discover_plugins=False) as ctx:
         with pytest.raises(UniLoomError) as not_init:
             await ctx.workspaces.open_workspace(
                 OpenWorkspaceInput(workspace_dir=str(repo_dir), create_if_missing=False)
@@ -69,7 +69,7 @@ async def test_embedded_workspace_persistence_and_vfs(tmp_path: Path) -> None:
         hidden_res = await ctx.vfs.search_entries(ws_id, VfsSearchInput(query="uniloom", field=VfsSearchField.PATH))
         assert hidden_res.total == 0
 
-    async with AppContext.create() as fresh_ctx:
+    async with AppContext.create(discover_plugins=False) as fresh_ctx:
         reloaded = await fresh_ctx.workspaces.open_workspace(
             OpenWorkspaceInput(workspace_dir=str(repo_dir), create_if_missing=False)
         )
@@ -94,7 +94,7 @@ async def test_external_readonly_mounts_overlay_and_snapshots(tmp_path: Path) ->
 
     base_before = sorted(p.relative_to(base_dir).as_posix() for p in base_dir.rglob("*"))
 
-    async with AppContext.create() as ctx:
+    async with AppContext.create(discover_plugins=False) as ctx:
         summary = await ctx.workspaces.open_workspace(
             OpenWorkspaceInput(
                 workspace_dir=str(ws_dir),
@@ -136,10 +136,22 @@ async def test_external_readonly_mounts_overlay_and_snapshots(tmp_path: Path) ->
         assert activated.is_active is True
         assert (await ctx.vfs.list_entries(summary.id, VfsListInput(path="bundles"))).total == 3
 
+        # Equal-priority mounts resolve deterministically in mount insertion order regardless of random mount IDs.
+        patch_dir = tmp_path / "game_patch_eq"
+        _write_bytes(patch_dir / "bundles" / "d.ab", b"equal-priority-override")
+        await ctx.workspaces.add_mount(summary.id, AddMountInput(path=str(patch_dir), priority=10))
+        job_3 = await ctx.jobs.wait_for_job(
+            (await ctx.workspaces.start_scan_job(summary.id, ScanWorkspaceInput(label="S3"))).job_id
+        )
+        assert job_3.status == JobStatus.COMPLETED
+        eq_items = await ctx.vfs.list_entries(summary.id, VfsListInput(path="bundles"))
+        d_item = next(item for item in eq_items.items if item.name == "d.ab")
+        assert d_item.size == len(b"equal-priority-override")
+
 
 async def test_close_workspace_rejects_while_job_active(tmp_path: Path) -> None:
     ws_dir = tmp_path / "ws_guard"
-    async with AppContext.create() as ctx:
+    async with AppContext.create(discover_plugins=False) as ctx:
         summary = await ctx.workspaces.open_workspace(OpenWorkspaceInput(workspace_dir=str(ws_dir)))
         started = asyncio.Event()
         release = asyncio.Event()

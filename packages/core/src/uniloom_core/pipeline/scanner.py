@@ -1,6 +1,6 @@
 # Copyright (c) 2024-2026, Harry Huang
 # @ BSD 3-Clause License
-"""Local read-only mount scanner building L1 blobs and L2 virtual file snapshots."""
+"""Local read-only mount scanner building local blobs and virtual file snapshots."""
 
 from __future__ import annotations
 
@@ -60,6 +60,9 @@ def _ensure_ancestors(
 ) -> None:
     parent = _parent_of(vpath)
     while parent is not None:
+        existing = folders.get(parent)
+        if existing is not None and existing.layer_priority == priority:
+            break
         _set_folder(parent, priority, folders, files)
         parent = _parent_of(parent)
 
@@ -88,9 +91,9 @@ def _scan_mounts_sync(
     files_by_path: dict[str, VirtualFileInput] = {}
     folders_by_path: dict[str, VirtualFileInput] = {}
 
-    resolved_mounts = [(mount, store.resolve_mount_path(mount)) for mount in mounts]
     scanned = 0
-    for mount, root in sorted(resolved_mounts, key=lambda pair: (pair[0].priority, pair[0].id)):
+    for _, mount in sorted(enumerate(mounts), key=lambda pair: (pair[1].priority, pair[0])):
+        root = store.resolve_mount_path(mount)
         if not root.exists() or not root.is_dir():
             raise UniLoomError(
                 ErrorCode.MOUNT_INVALID_PATH,
@@ -170,7 +173,7 @@ async def scan_local_mounts(
     label: str | None = None,
     version_tag: str | None = None,
 ) -> SnapshotRecord:
-    """Scans all read-only mounts of a workspace and persists a new active L2 snapshot."""
+    """Scans all read-only mounts of a workspace and persists a new active snapshot."""
     mounts = list(store.config.mounts)
 
     job_ctx.update_message(f"Scanning {len(mounts)} mount(s)...")

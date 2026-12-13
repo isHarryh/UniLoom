@@ -22,7 +22,7 @@ class WorkspaceConfig(BaseModel):
     schema_version: int = 1
     id: str
     name: str
-    plugin_id: str = "generic-unity"
+    plugin_id: str | None = None
     created_at: datetime
     mounts: list[MountConfig] = Field(default_factory=list)
 
@@ -51,7 +51,7 @@ class WorkspaceSummary(BaseModel):
     id: str
     name: str
     workspace_dir: str
-    plugin_id: str
+    plugin_id: str | None = None
     mounts: list[MountConfig] = Field(default_factory=list)
     active_snapshot_id: str | None = None
     created_at: datetime
@@ -62,6 +62,7 @@ class ScanWorkspaceInput(BaseModel):
 
     label: str | None = None
     version_tag: str | None = None
+    auto_index: bool = False
 
 
 class ScanWorkspaceResult(BaseModel):

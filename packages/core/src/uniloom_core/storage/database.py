@@ -1,11 +1,12 @@
 # Copyright (c) 2024-2026, Harry Huang
 # @ BSD 3-Clause License
-"""Async SQLite storage adapter for UniLoom L1-L2 tables and migrations."""
+"""Async SQLite storage adapter for workspace migrations, snapshots, VFS, and assets."""
 
 from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 from collections.abc import AsyncGenerator, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -25,17 +26,47 @@ from uniloom_core.models.domain import (
     VfsEntryType,
 )
 from uniloom_core.models.vfs import VfsNodeItem, VfsSearchField, VfsTreeNode
+from uniloom_core.storage.asset_repo import AssetRepositoryMixin, SnapshotFileForIndex
+from uniloom_core.storage.sql_helpers import (
+    count_rows,
+    escape_like,
+    format_fts_phrase,
+    prefixed_columns,
+)
 
-_SNAPSHOT_COLUMNS = "id, label, source_type, version_tag, is_active, metadata_json, created_at"
+_SNAPSHOT_COLUMNS = (
+    "id, label, source_type, version_tag, is_active, metadata_json, created_at, indexed_plugin_id, indexed_at"
+)
+_VFS_NODE_COLUMNS = "id, snapshot_id, name, path, parent_path, entry_type, size, blob_id, layer_priority"
 _VFS_SEARCH_COLUMNS: dict[VfsSearchField, str] = {
     VfsSearchField.NAME: "name",
     VfsSearchField.PATH: "path",
 }
 
 
+def _split_sql_statements(sql_script: str) -> list[str]:
+    statements: list[str] = []
+    buffer: list[str] = []
+    for line in sql_script.splitlines(keepends=True):
+        stripped = line.strip()
+        if not buffer and (not stripped or stripped.startswith("--")):
+            continue
+        buffer.append(line)
+        candidate = "".join(buffer)
+        if sqlite3.complete_statement(candidate):
+            stmt = candidate.strip()
+            if stmt:
+                statements.append(stmt)
+            buffer.clear()
+    remainder = "".join(buffer).strip()
+    if remainder:
+        statements.append(remainder)
+    return statements
+
+
 @dataclass(slots=True)
 class LocalBlobInput:
-    """Intermediate payload for upserting a locally mounted L1 blob."""
+    """Intermediate payload for upserting a locally mounted blob."""
 
     mount_id: str
     local_path: str
@@ -45,7 +76,7 @@ class LocalBlobInput:
 
 @dataclass(slots=True)
 class VirtualFileInput:
-    """Intermediate payload for inserting an L2 virtual file or folder."""
+    """Intermediate payload for inserting a virtual file or folder."""
 
     path: str
     name: str
@@ -57,8 +88,8 @@ class VirtualFileInput:
     metadata_json: str = "{}"
 
 
-class WorkspaceDatabase:
-    """Manages an async SQLite connection, migrations, and L1-L2 queries for one workspace."""
+class WorkspaceDatabase(AssetRepositoryMixin):
+    """Manages an async SQLite connection, migrations, snapshots, VFS, and asset queries."""
 
     def __init__(self, db_path: Path) -> None:
         self._db_path = db_path
@@ -143,11 +174,14 @@ class WorkspaceDatabase:
             if version in applied:
                 continue
 
-            await conn.executescript(sql_file.read_text(encoding="utf-8"))
-            await conn.execute(
-                "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
-                (version, datetime.now(UTC).isoformat()),
-            )
+            statements = _split_sql_statements(sql_file.read_text(encoding="utf-8"))
+            async with self._transaction() as tx_conn:
+                for stmt in statements:
+                    await tx_conn.execute(stmt)
+                await tx_conn.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+                    (version, datetime.now(UTC).isoformat()),
+                )
             logger.debug("Applied migration {} to {}", sql_file.name, self._db_path)
 
     async def get_schema_versions(self) -> list[int]:
@@ -185,6 +219,27 @@ class WorkspaceDatabase:
                 row = await cur.fetchone()
             return self._row_to_snapshot(row) if row is not None else None
 
+    async def resolve_snapshot_id(self, requested_id: str | None, *, workspace_id: str) -> str:
+        """Validates an explicit snapshot ID or resolves the currently active snapshot."""
+        if requested_id is not None:
+            snapshot = await self.get_snapshot(requested_id)
+            if snapshot is None:
+                raise UniLoomError(
+                    ErrorCode.SNAPSHOT_NOT_FOUND,
+                    f"Snapshot not found: {requested_id}",
+                    details={"snapshot_id": requested_id},
+                )
+            return snapshot.id
+
+        active = await self.get_active_snapshot()
+        if active is None:
+            raise UniLoomError(
+                ErrorCode.SNAPSHOT_NOT_FOUND,
+                f"Workspace '{workspace_id}' has no active snapshot yet",
+                details={"workspace_id": workspace_id},
+            )
+        return active.id
+
     async def activate_snapshot(self, snapshot_id: str) -> SnapshotRecord:
         """Marks the specified snapshot as active."""
         async with self._lock, self._transaction() as conn:
@@ -215,7 +270,7 @@ class WorkspaceDatabase:
         entries: list[VirtualFileInput],
         activate: bool = True,
     ) -> SnapshotRecord:
-        """Atomically upserts L1 local blobs and inserts a new L2 snapshot with its VFS entries."""
+        """Atomically upserts local blobs and inserts a new snapshot with its VFS entries."""
         now = datetime.now(UTC)
         now_iso = now.isoformat()
 
@@ -228,6 +283,10 @@ class WorkspaceDatabase:
                     ON CONFLICT (mount_id, local_path)
                     WHERE mount_id IS NOT NULL AND local_path IS NOT NULL
                     DO UPDATE SET
+                        sha256 = CASE
+                            WHEN blobs.size = excluded.size AND blobs.mtime_ns IS excluded.mtime_ns THEN blobs.sha256
+                            ELSE NULL
+                        END,
                         size = excluded.size,
                         mtime_ns = excluded.mtime_ns,
                         updated_at = excluded.updated_at
@@ -394,25 +453,26 @@ class WorkspaceDatabase:
                 )
 
             if len(query) >= 3:
-                escaped = query.replace('"', '""')
+                fts_expr = format_fts_phrase(query, column=column)
+                if fts_expr is None:
+                    return [], 0
                 return await self._query_vfs_page(
                     snapshot_id=snapshot_id,
                     from_sql="virtual_files_fts JOIN virtual_files vf ON vf.id = virtual_files_fts.rowid",
                     where_sql="virtual_files_fts MATCH ? AND vf.snapshot_id = ?",
                     order_by="vf.entry_type DESC, vf.path ASC",
-                    params=(f'{column}:"{escaped}"', snapshot_id),
+                    params=(fts_expr, snapshot_id),
                     offset=offset,
                     limit=limit,
                     alias="vf.",
                 )
 
-            escaped_like = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             return await self._query_vfs_page(
                 snapshot_id=snapshot_id,
                 from_sql="virtual_files",
                 where_sql=f"snapshot_id = ? AND {column} LIKE ? ESCAPE '\\'",
                 order_by="entry_type DESC, path ASC",
-                params=(snapshot_id, f"%{escaped_like}%"),
+                params=(snapshot_id, f"%{escape_like(query)}%"),
                 offset=offset,
                 limit=limit,
             )
@@ -430,17 +490,11 @@ class WorkspaceDatabase:
         alias: str = "",
     ) -> tuple[list[VfsNodeItem], int]:
         conn = self._require_conn()
-        async with conn.execute(f"SELECT COUNT(*) AS cnt FROM {from_sql} WHERE {where_sql}", params) as cur:
-            row = await cur.fetchone()
-            total = int(row["cnt"]) if row is not None else 0
-
+        total = await count_rows(conn, from_sql, where_sql, params)
         if total == 0:
             return [], 0
 
-        cols = (
-            f"{alias}id, {alias}snapshot_id, {alias}name, {alias}path, {alias}parent_path, "
-            f"{alias}entry_type, {alias}size, {alias}blob_id, {alias}layer_priority"
-        )
+        cols = prefixed_columns(_VFS_NODE_COLUMNS, alias)
         async with conn.execute(
             f"SELECT {cols} FROM {from_sql} WHERE {where_sql} ORDER BY {order_by} LIMIT ? OFFSET ?",
             (*params, limit, offset),
@@ -498,6 +552,7 @@ class WorkspaceDatabase:
 
     @staticmethod
     def _row_to_snapshot(row: aiosqlite.Row) -> SnapshotRecord:
+        indexed_at_raw = row["indexed_at"]
         return SnapshotRecord(
             id=str(row["id"]),
             label=str(row["label"]),
@@ -506,4 +561,9 @@ class WorkspaceDatabase:
             is_active=bool(row["is_active"]),
             metadata=json.loads(row["metadata_json"]) if row["metadata_json"] else {},
             created_at=datetime.fromisoformat(row["created_at"]),
+            indexed_plugin_id=str(row["indexed_plugin_id"]) if row["indexed_plugin_id"] else None,
+            indexed_at=datetime.fromisoformat(indexed_at_raw) if indexed_at_raw else None,
         )
+
+
+__all__ = ["LocalBlobInput", "SnapshotFileForIndex", "VirtualFileInput", "WorkspaceDatabase"]

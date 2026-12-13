@@ -1,6 +1,6 @@
 # Copyright (c) 2024-2026, Harry Huang
 # @ BSD 3-Clause License
-"""Pydantic v2 domain models for UniLoom L1-L2 layers."""
+"""Pydantic v2 domain models for blobs, snapshots, and virtual filesystem entries."""
 
 from datetime import datetime
 from enum import StrEnum
@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 
 
 class BlobStatus(StrEnum):
-    """Storage locality state of an L1 Blob record."""
+    """Storage locality state of a Blob record."""
 
     LOCAL_MOUNTED = "local_mounted"
     CACHED_CAS = "cached_cas"
@@ -18,7 +18,7 @@ class BlobStatus(StrEnum):
 
 
 class SnapshotSourceType(StrEnum):
-    """Origin type of an L2 Snapshot."""
+    """Origin type of a Snapshot."""
 
     LOCAL = "local"
     REMOTE = "remote"
@@ -26,7 +26,7 @@ class SnapshotSourceType(StrEnum):
 
 
 class SnapshotRecord(BaseModel):
-    """L2 immutable version snapshot manifest header."""
+    """Immutable version snapshot manifest header."""
 
     id: str
     label: str
@@ -35,10 +35,12 @@ class SnapshotRecord(BaseModel):
     is_active: bool = False
     metadata: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime
+    indexed_plugin_id: str | None = None
+    indexed_at: datetime | None = None
 
 
 class VfsEntryType(StrEnum):
-    """Node type inside the L2 virtual filesystem."""
+    """Node type inside the virtual filesystem."""
 
     FILE = "file"
     FOLDER = "folder"

@@ -1,6 +1,6 @@
 -- Copyright (c) 2024-2026, Harry Huang
 -- @ BSD 3-Clause License
--- Migration 0001: Initialize L1 (Blobs) and L2 (Snapshots, Virtual Files, FTS5) tables.
+-- Migration 0001: Initialize blobs, snapshots, and virtual file tables with FTS5.
 
 CREATE TABLE IF NOT EXISTS blobs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -64,9 +64,6 @@ CREATE TABLE IF NOT EXISTS virtual_files (
 
 CREATE INDEX IF NOT EXISTS idx_vf_snapshot_parent
     ON virtual_files (snapshot_id, parent_path, entry_type DESC, name ASC);
-
-CREATE INDEX IF NOT EXISTS idx_vf_snapshot_name
-    ON virtual_files (snapshot_id, name);
 
 CREATE INDEX IF NOT EXISTS idx_vf_blob
     ON virtual_files (blob_id)

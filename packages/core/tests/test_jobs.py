@@ -61,7 +61,13 @@ async def test_job_conflict_warning_isolation_and_event_stream() -> None:
     )
 
     replayed = [ev.kind async for ev in manager.subscribe(job.id)]
-    assert replayed[-1] == JobEventKind.COMPLETED
+    assert replayed == [
+        JobEventKind.STARTED,
+        JobEventKind.PROGRESS,
+        JobEventKind.WARNING,
+        JobEventKind.PROGRESS,
+        JobEventKind.COMPLETED,
+    ]
     assert manager.cleanup_completed() == 1
 
 

@@ -36,6 +36,7 @@
 ### 开发进度
 
 - [x] 搭建基础设施和最小可运行的 Web API 系统
+- [x] 落地容器解析、原生对象与依赖图、逻辑资产存储、插件协议及内核内置的标准 Unity 解包/预览/导出闭环
 
 ## 免责声明 <sub>Disclaimer</sub>
 
@@ -59,6 +60,7 @@ uv run uniloom-server
 ```bash
 uv run ruff check --fix
 uv run ruff format
+uv run pyright
 uv run pytest
 ```
 

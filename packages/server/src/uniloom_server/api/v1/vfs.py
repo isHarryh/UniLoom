@@ -1,6 +1,6 @@
 # Copyright (c) 2024-2026, Harry Huang
 # @ BSD 3-Clause License
-"""Thin HTTP routes for L2 VFS listing, lazy tree expansion, and search."""
+"""Thin HTTP routes for VFS listing, lazy tree expansion, and search."""
 
 from typing import Annotated
 

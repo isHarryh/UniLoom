@@ -2,6 +2,25 @@
 # @ BSD 3-Clause License
 """Public Pydantic v2 contracts exported by `uniloom_core.models`."""
 
+from uniloom_core.models.assets import (
+    AssetObjectListInput,
+    AssetObjectRecord,
+    ContainerListInput,
+    ContainerRecord,
+    ContainerStatus,
+    ContainerType,
+    ExportAssetsInput,
+    ExportAssetsResult,
+    IndexSnapshotInput,
+    IndexSnapshotResult,
+    LogicalAssetDetail,
+    LogicalAssetListInput,
+    LogicalAssetMemberRecord,
+    LogicalAssetRecord,
+    LogicalAssetType,
+    ObjectDependenciesResult,
+    ObjectDependencyEdge,
+)
 from uniloom_core.models.domain import (
     BlobStatus,
     SnapshotRecord,
@@ -9,6 +28,7 @@ from uniloom_core.models.domain import (
     VfsEntryType,
 )
 from uniloom_core.models.jobs import JobEvent, JobEventKind, JobInfo, JobStatus
+from uniloom_core.models.plugins import PluginInfo, ProbeResult, SetWorkspacePluginInput
 from uniloom_core.models.vfs import (
     PaginatedResult,
     VfsListInput,
@@ -29,16 +49,36 @@ from uniloom_core.models.workspace import (
 
 __all__ = [
     "AddMountInput",
+    "AssetObjectListInput",
+    "AssetObjectRecord",
     "BlobStatus",
+    "ContainerListInput",
+    "ContainerRecord",
+    "ContainerStatus",
+    "ContainerType",
+    "ExportAssetsInput",
+    "ExportAssetsResult",
+    "IndexSnapshotInput",
+    "IndexSnapshotResult",
     "JobEvent",
     "JobEventKind",
     "JobInfo",
     "JobStatus",
+    "LogicalAssetDetail",
+    "LogicalAssetListInput",
+    "LogicalAssetMemberRecord",
+    "LogicalAssetRecord",
+    "LogicalAssetType",
     "MountConfig",
+    "ObjectDependenciesResult",
+    "ObjectDependencyEdge",
     "OpenWorkspaceInput",
     "PaginatedResult",
+    "PluginInfo",
+    "ProbeResult",
     "ScanWorkspaceInput",
     "ScanWorkspaceResult",
+    "SetWorkspacePluginInput",
     "SnapshotRecord",
     "SnapshotSourceType",
     "VfsEntryType",

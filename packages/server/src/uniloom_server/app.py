@@ -18,25 +18,31 @@ ERROR_STATUS_MAP: dict[ErrorCode, int] = {
     ErrorCode.WORKSPACE_NOT_FOUND: 404,
     ErrorCode.MOUNT_NOT_FOUND: 404,
     ErrorCode.SNAPSHOT_NOT_FOUND: 404,
+    ErrorCode.PLUGIN_NOT_FOUND: 404,
+    ErrorCode.CONTAINER_NOT_FOUND: 404,
+    ErrorCode.OBJECT_NOT_FOUND: 404,
+    ErrorCode.ASSET_NOT_FOUND: 404,
     ErrorCode.JOB_NOT_FOUND: 404,
     ErrorCode.WORKSPACE_INVALID_PATH: 400,
     ErrorCode.MOUNT_INVALID_PATH: 400,
+    ErrorCode.EXPORT_INVALID_PATH: 400,
     ErrorCode.WORKSPACE_ALREADY_OPEN: 409,
     ErrorCode.MOUNT_DUPLICATE: 409,
     ErrorCode.JOB_CONFLICT: 409,
+    ErrorCode.PREVIEW_UNSUPPORTED: 415,
     ErrorCode.INTERNAL_ERROR: 500,
 }
 
 
-@asynccontextmanager
-async def _lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
-    async with AppContext.create() as ctx:
-        app.state.app_context = ctx
-        yield
-
-
-def create_app() -> FastAPI:
+def create_app(*, discover_plugins: bool = True) -> FastAPI:
     """Creates and configures the UniLoom FastAPI application."""
+
+    @asynccontextmanager
+    async def _lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
+        async with AppContext.create(discover_plugins=discover_plugins) as ctx:
+            app.state.app_context = ctx
+            yield
+
     app = FastAPI(
         title="UniLoom API",
         version="1.0.0",

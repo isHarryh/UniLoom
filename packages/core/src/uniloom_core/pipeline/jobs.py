@@ -108,7 +108,10 @@ class _ManagedJob:
             data=data or {},
             timestamp=datetime.now(UTC),
         )
-        self._history.append(event)
+        if kind == JobEventKind.PROGRESS and self._history and self._history[-1].kind == JobEventKind.PROGRESS:
+            self._history[-1] = event
+        else:
+            self._history.append(event)
         for queue in list(self._subscribers):
             queue.put_nowait(event)
         return event
@@ -175,12 +178,15 @@ class JobManager:
             raise UniLoomError(ErrorCode.JOB_NOT_FOUND, f"Job not found: {job_id}", details={"job_id": job_id})
         return job
 
-    def has_active_jobs_with_key_prefix(self, prefix: str) -> bool:
-        """Returns True if any unfinished job holds an exclusive key starting with `prefix`."""
-        return any(
-            not job.is_finished and any(key.startswith(prefix) for key in job.exclusive_keys)
-            for job in self._jobs.values()
-        )
+    def reject_if_active(self, key_prefix: str, *, action: str) -> None:
+        """Raises `JOB_CONFLICT` if any unfinished job holds an exclusive key starting with `key_prefix`."""
+        for job in self._jobs.values():
+            if not job.is_finished and any(k.startswith(key_prefix) for k in job.exclusive_keys):
+                raise UniLoomError(
+                    ErrorCode.JOB_CONFLICT,
+                    f"Cannot {action} while job '{job.title}' ({job.id}) is still running",
+                    details={"conflicting_job_id": job.id, "exclusive_key_prefix": key_prefix},
+                )
 
     async def submit(
         self,
@@ -322,14 +328,13 @@ class JobManager:
 
     async def shutdown(self) -> None:
         """Cancels active background tasks and marks cancelled pending jobs as terminal."""
-        active_jobs = [job for job in self._jobs.values() if job._task is not None and not job._task.done()]
-        for job in active_jobs:
-            assert job._task is not None
-            job._task.cancel()
-        if active_jobs:
-            await asyncio.gather(*(job._task for job in active_jobs if job._task is not None), return_exceptions=True)
+        active = [(job, job._task) for job in self._jobs.values() if job._task is not None and not job._task.done()]
+        for _, task in active:
+            task.cancel()
+        if active:
+            await asyncio.gather(*(task for _, task in active), return_exceptions=True)
 
-        for job in active_jobs:
+        for job, _ in active:
             if not job.is_finished:
                 job.status = JobStatus.CANCELLED
                 job.finished_at = datetime.now(UTC)
