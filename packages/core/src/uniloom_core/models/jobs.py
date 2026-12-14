@@ -4,7 +4,7 @@
 
 from datetime import datetime
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -32,25 +32,20 @@ class JobEventKind(StrEnum):
     CANCELLED = "cancelled"
 
 
-class JobEvent(BaseModel):
-    """Protocol-agnostic progress or lifecycle event for a job."""
+class StreamEventKind(StrEnum):
+    """Event names emitted over the unified realtime SSE stream."""
 
-    job_id: str
-    kind: JobEventKind
-    message: str = ""
-    done: float | None = None
-    total: float | None = None
-    progress_percent: float | None = None
-    eta_seconds: float | None = None
-    error_code: ErrorCode | None = None
-    data: dict[str, Any] = Field(default_factory=dict)
-    timestamp: datetime
+    SNAPSHOT = "snapshot"
+    HEARTBEAT = "heartbeat"
+    JOB_UPDATE = "job_update"
+    JOBS_CLEANED = "jobs_cleaned"
 
 
 class JobInfo(BaseModel):
     """Current snapshot of a registered job's state."""
 
     id: str
+    workspace_id: str | None = None
     title: str
     status: JobStatus
     message: str = ""
@@ -58,9 +53,44 @@ class JobInfo(BaseModel):
     total: float | None = None
     progress_percent: float | None = None
     eta_seconds: float | None = None
+    warnings: list[str] = Field(default_factory=list)
     error: str | None = None
     error_code: ErrorCode | None = None
     result: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime
     started_at: datetime | None = None
     finished_at: datetime | None = None
+
+
+class EventsSnapshotPayload(BaseModel):
+    """Initial snapshot payload sent immediately when a realtime SSE client connects."""
+
+    status: Literal["ok"] = "ok"
+    jobs: list[JobInfo] = Field(default_factory=list)
+    timestamp: datetime
+
+
+class HeartbeatPayload(BaseModel):
+    """Periodic liveness heartbeat payload sent over the realtime SSE stream."""
+
+    status: Literal["ok"] = "ok"
+    timestamp: datetime
+
+
+class JobUpdatePayload(BaseModel):
+    """Incremental job update payload broadcast over the realtime SSE stream."""
+
+    event_kind: JobEventKind
+    job: JobInfo
+    warning: str | None = None
+    timestamp: datetime
+
+
+class JobsCleanedPayload(BaseModel):
+    """Notification payload broadcast when finished jobs are cleaned up."""
+
+    removed_ids: list[str] = Field(default_factory=list)
+    timestamp: datetime
+
+
+type GlobalStreamPayload = EventsSnapshotPayload | HeartbeatPayload | JobUpdatePayload | JobsCleanedPayload

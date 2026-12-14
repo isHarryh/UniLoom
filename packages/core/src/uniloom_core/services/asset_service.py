@@ -94,12 +94,13 @@ class AssetService:
                     snapshot_id=snapshot_id,
                     job_ctx=job_ctx,
                 )
-                return {"workspace_id": workspace_id, **asdict(summary)}
+                return asdict(summary)
 
             job_info = await self._job_manager.submit(
                 title=f"Index snapshot '{snapshot_id}'",
                 runner=_runner,
                 exclusive_keys={handle.pipeline_job_key},
+                workspace_id=workspace_id,
             )
             return IndexSnapshotResult(
                 job_id=job_info.id,
@@ -222,12 +223,13 @@ class AssetService:
                     query=data.query,
                     job_ctx=job_ctx,
                 )
-                return {"workspace_id": workspace_id, **asdict(summary)}
+                return asdict(summary)
 
             job_info = await self._job_manager.submit(
                 title=f"Export assets from '{snapshot_id}'",
                 runner=_runner,
                 exclusive_keys={handle.pipeline_job_key},
+                workspace_id=workspace_id,
             )
             return ExportAssetsResult(
                 job_id=job_info.id,

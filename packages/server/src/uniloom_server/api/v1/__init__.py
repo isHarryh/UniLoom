@@ -4,9 +4,10 @@
 
 from fastapi import APIRouter
 
-from uniloom_server.api.v1 import assets, jobs, plugins, vfs, workspaces
+from uniloom_server.api.v1 import assets, events, jobs, plugins, vfs, workspaces
 
 router = APIRouter(prefix="/api/v1")
+router.include_router(events.router)
 router.include_router(workspaces.router)
 router.include_router(vfs.router)
 router.include_router(assets.router)

@@ -4,7 +4,34 @@ import type { components, paths } from "./schema";
 export type WorkspaceSummary = components["schemas"]["WorkspaceSummary"];
 export type OpenWorkspaceInput = components["schemas"]["OpenWorkspaceInput"];
 export type AddMountInput = components["schemas"]["AddMountInput"];
+export type MountConfig = components["schemas"]["MountConfig"];
 export type SnapshotRecord = components["schemas"]["SnapshotRecord"];
+export type ScanWorkspaceInput = components["schemas"]["ScanWorkspaceInput"];
+export type ScanWorkspaceResult = components["schemas"]["ScanWorkspaceResult"];
+export type IndexSnapshotInput = components["schemas"]["IndexSnapshotInput"];
+export type IndexSnapshotResult = components["schemas"]["IndexSnapshotResult"];
+export type JobInfo = components["schemas"]["JobInfo"];
+export type JobStatus = components["schemas"]["JobStatus"];
+
+type JobEventKind = "started" | "progress" | "warning" | "completed" | "failed" | "cancelled";
+
+export interface EventsSnapshotPayload {
+  status: "ok";
+  jobs: JobInfo[];
+  timestamp: string;
+}
+
+export interface JobUpdatePayload {
+  event_kind: JobEventKind;
+  job: JobInfo;
+  warning?: string | null;
+  timestamp: string;
+}
+
+export interface JobsCleanedPayload {
+  removed_ids: string[];
+  timestamp: string;
+}
 
 interface UniLoomErrorPayload {
   code?: unknown;

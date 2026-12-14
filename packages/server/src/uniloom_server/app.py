@@ -9,7 +9,7 @@ import ipaddress
 import socket
 import threading
 import webbrowser
-from collections.abc import AsyncGenerator, Callable, Sequence
+from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
@@ -80,11 +80,6 @@ def create_app(
             content={"code": ErrorCode.INTERNAL_ERROR.value, "message": "Internal server error", "details": {}},
         )
 
-    @app.get("/health", tags=["system"])
-    async def health() -> dict[str, str]:
-        """Returns a lightweight liveness status response."""
-        return {"status": "ok"}
-
     app.include_router(v1_router)
 
     if mount_frontend:
@@ -127,18 +122,9 @@ def _build_browser_url(host: str, port: int) -> str:
 class _BrowserOpeningServer(uvicorn.Server):
     """Uvicorn server subclass that launches the browser in a daemon thread after binding."""
 
-    def __init__(
-        self,
-        config: uvicorn.Config,
-        *,
-        opener: Callable[[str], object] = webbrowser.open,
-    ) -> None:
-        super().__init__(config)
-        self._opener = opener
-
     def _open_browser_safe(self, url: str) -> None:
         try:
-            self._opener(url)
+            webbrowser.open(url)
         except Exception as exc:
             logger.warning("Failed to open browser for {}: {}", url, exc)
 
@@ -174,6 +160,7 @@ def run(argv: Sequence[str] | None = None) -> None:
         host=args.host,
         port=args.port,
         log_level="info",
+        timeout_graceful_shutdown=3,
     )
     server = _BrowserOpeningServer(config) if args.open else uvicorn.Server(config)
     with suppress(KeyboardInterrupt):

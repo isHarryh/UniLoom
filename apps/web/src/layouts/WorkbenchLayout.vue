@@ -1,22 +1,26 @@
 <script setup lang="ts">
 import { Box, Connection, FolderOpened, Monitor, Moon, Odometer, Sunny } from "@element-plus/icons-vue";
+import { ElMessage } from "element-plus";
 import { storeToRefs } from "pinia";
 import { computed, onMounted, onUnmounted } from "vue";
 import { useI18n } from "vue-i18n";
 import { useRoute } from "vue-router";
-import { useHealthStore } from "@/stores/health";
+import { extractErrorMessage } from "@/api/client";
+import FloatingTaskDock, { type FloatingTaskItem } from "@/components/FloatingTaskDock.vue";
 import { type ThemeMode, usePreferencesStore } from "@/stores/preferences";
+import { useRealtimeStore } from "@/stores/realtime";
 import { useWorkspacesStore } from "@/stores/workspaces";
+import { formatDateTime, formatJobProgressMeta, formatJobStats } from "@/utils/format";
 
-const { t } = useI18n();
+const { t, locale } = useI18n();
 const route = useRoute();
 
 const preferences = usePreferencesStore();
-const healthStore = useHealthStore();
+const realtimeStore = useRealtimeStore();
 const workspacesStore = useWorkspacesStore();
 
-const { locale, themeMode } = storeToRefs(preferences);
-const { status: healthStatus, checking: healthChecking } = storeToRefs(healthStore);
+const { locale: activeLocale, themeMode } = storeToRefs(preferences);
+const { connectionStatus, jobs, hasUnreadAttention, cleaning } = storeToRefs(realtimeStore);
 const { currentWorkspace, workspaces } = storeToRefs(workspacesStore);
 
 const activeWorkspaceId = computed<string | null>(() => {
@@ -37,24 +41,24 @@ const activeWorkspaceName = computed<string>(() => {
 
 const activeMenu = computed<string>(() => route.path);
 
-const healthTagType = computed<"success" | "danger" | "info">(() => {
-  if (healthStatus.value === "online") {
+const connectionTagType = computed<"success" | "danger" | "info">(() => {
+  if (connectionStatus.value === "online") {
     return "success";
   }
-  if (healthStatus.value === "offline") {
+  if (connectionStatus.value === "offline") {
     return "danger";
   }
   return "info";
 });
 
-const healthLabel = computed<string>(() => {
-  if (healthStatus.value === "online") {
+const connectionLabel = computed<string>(() => {
+  if (connectionStatus.value === "online") {
     return t("header.backendOnline");
   }
-  if (healthStatus.value === "offline") {
+  if (connectionStatus.value === "offline") {
     return t("header.backendOffline");
   }
-  return t("header.backendChecking");
+  return t("header.backendConnecting");
 });
 
 const themeOptions = computed<Array<{ value: ThemeMode; label: string }>>(() => [
@@ -63,12 +67,38 @@ const themeOptions = computed<Array<{ value: ThemeMode; label: string }>>(() => 
   { value: "dark", label: t("header.theme.dark") },
 ]);
 
+const dockTasks = computed<FloatingTaskItem[]>(() =>
+  jobs.value.map((job) => ({
+    id: job.id,
+    title: job.title,
+    status: job.status,
+    message: job.message,
+    progressPercent: job.progress_percent ?? null,
+    progressMeta: formatJobProgressMeta(job, t),
+    stats: formatJobStats(job, t),
+    warnings: job.warnings ?? [],
+    error: job.error ?? null,
+    timeLabel: formatDateTime(job.finished_at ?? job.started_at ?? job.created_at, locale.value, "short"),
+  })),
+);
+
+async function handleCleanupJobs(): Promise<void> {
+  try {
+    const removed = await realtimeStore.cleanupFinishedJobs();
+    if (removed > 0) {
+      ElMessage.success(t("tasks.cleanedToast", { count: removed }));
+    }
+  } catch (error) {
+    ElMessage.error(extractErrorMessage(error, t("common.unknownError")));
+  }
+}
+
 onMounted(() => {
-  healthStore.startPolling();
+  realtimeStore.connect();
 });
 
 onUnmounted(() => {
-  healthStore.stopPolling();
+  realtimeStore.disconnect();
 });
 </script>
 
@@ -101,7 +131,7 @@ onUnmounted(() => {
           <span>{{ t("nav.workspaces") }}</span>
         </el-menu-item>
 
-        <el-menu-item-group v-if="activeWorkspaceId" :title="activeWorkspaceName || t('nav.currentWorkspace')">
+        <el-menu-item-group v-if="activeWorkspaceId" :title="activeWorkspaceName">
           <el-menu-item :index="`/workspaces/${activeWorkspaceId}`">
             <el-icon><Odometer /></el-icon>
             <span>{{ t("nav.overview") }}</span>
@@ -112,10 +142,10 @@ onUnmounted(() => {
 
     <el-container direction="vertical" class="min-w-0">
       <el-header
-        class="flex items-center justify-between border-b border-[var(--el-border-color-light)] bg-[var(--el-bg-color)] px-6!"
+        class="flex items-center justify-between gap-3 border-b border-[var(--el-border-color-light)] bg-[var(--el-bg-color)] px-6!"
       >
-        <div class="flex min-w-0 items-center gap-2">
-          <el-breadcrumb separator="/">
+        <div class="min-w-0 flex-1 overflow-hidden">
+          <el-breadcrumb separator="/" class="whitespace-nowrap">
             <el-breadcrumb-item :to="{ name: 'workspaces' }">
               {{ t("nav.workspaces") }}
             </el-breadcrumb-item>
@@ -125,13 +155,18 @@ onUnmounted(() => {
           </el-breadcrumb>
         </div>
 
-        <div class="flex items-center gap-3">
-          <el-tooltip :content="t('header.refreshHealth')" placement="bottom">
-            <el-button text size="small" :loading="healthChecking" @click="healthStore.checkHealth()">
-              <el-tag :type="healthTagType" effect="light" round>
+        <div class="flex shrink-0 items-center gap-3">
+          <el-tooltip :content="t('header.reconnectEvents')" placement="bottom">
+            <el-button
+              text
+              size="small"
+              :loading="connectionStatus === 'connecting'"
+              @click="realtimeStore.reconnect()"
+            >
+              <el-tag :type="connectionTagType" effect="light" round>
                 <span class="inline-flex items-center gap-1">
                   <el-icon><Connection /></el-icon>
-                  {{ healthLabel }}
+                  {{ connectionLabel }}
                 </span>
               </el-tag>
             </el-button>
@@ -157,12 +192,12 @@ onUnmounted(() => {
                   <path d="M14 18h6" />
                 </svg>
               </el-icon>
-              {{ locale === "zh-CN" ? "中文" : "English" }}
+              {{ activeLocale === "zh-CN" ? "中文" : "English" }}
             </el-button>
             <template #dropdown>
               <el-dropdown-menu>
-                <el-dropdown-item command="zh-CN" :disabled="locale === 'zh-CN'"> 中文 (简体) </el-dropdown-item>
-                <el-dropdown-item command="en-US" :disabled="locale === 'en-US'"> English </el-dropdown-item>
+                <el-dropdown-item command="zh-CN" :disabled="activeLocale === 'zh-CN'"> 中文 (简体) </el-dropdown-item>
+                <el-dropdown-item command="en-US" :disabled="activeLocale === 'en-US'"> English </el-dropdown-item>
               </el-dropdown-menu>
             </template>
           </el-dropdown>
@@ -192,9 +227,17 @@ onUnmounted(() => {
         </div>
       </el-header>
 
-      <el-main class="overflow-y-auto bg-[var(--el-bg-color-page)] p-6!">
+      <el-main class="overflow-y-auto bg-[var(--el-bg-color-page)] p-6! pb-20!">
         <router-view />
       </el-main>
     </el-container>
+
+    <FloatingTaskDock
+      :tasks="dockTasks"
+      :has-attention="hasUnreadAttention"
+      :cleaning="cleaning"
+      @cleanup="handleCleanupJobs"
+      @open="realtimeStore.clearAttention()"
+    />
   </el-container>
 </template>

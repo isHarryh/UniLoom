@@ -4,7 +4,8 @@
 
 from pathlib import Path
 
-from conftest import collect_job_sse
+from conftest import open_sse_stream, wait_for_job_via_events
+from fastapi import FastAPI
 from httpx import AsyncClient
 from uniloom_core.errors import ErrorCode
 from uniloom_server.app import ERROR_STATUS_MAP
@@ -14,7 +15,11 @@ def test_error_status_map_is_exhaustive() -> None:
     assert set(ERROR_STATUS_MAP.keys()) == set(ErrorCode)
 
 
-async def test_api_v1_end_to_end_workspace_vfs_and_sse(async_client: AsyncClient, tmp_path: Path) -> None:
+async def test_api_v1_end_to_end_workspace_vfs_and_sse(
+    server_app: FastAPI,
+    async_client: AsyncClient,
+    tmp_path: Path,
+) -> None:
     repo_dir = tmp_path / "self_repo"
     (repo_dir / "assets" / "char").mkdir(parents=True)
     (repo_dir / "assets" / "char" / "texas.ab").write_bytes(b"texas-bundle")
@@ -24,9 +29,12 @@ async def test_api_v1_end_to_end_workspace_vfs_and_sse(async_client: AsyncClient
     extra_dir.mkdir()
     (extra_dir / "extra_item.ab").write_bytes(b"extra")
 
-    assert (await async_client.get("/health")).status_code == 200
-    openapi = (await async_client.get("/openapi.json")).json()
-    assert "/api/v1/workspaces/open" in openapi["paths"]
+    async with open_sse_stream(server_app) as events:
+        async for event_name, payload in events:
+            assert event_name == "snapshot"
+            assert payload["status"] == "ok"
+            assert payload["jobs"] == []
+            break
 
     open_resp = await async_client.post(
         "/api/v1/workspaces/open", json={"workspace_dir": str(repo_dir), "mount_self": True}
@@ -53,10 +61,10 @@ async def test_api_v1_end_to_end_workspace_vfs_and_sse(async_client: AsyncClient
     assert scan_resp.status_code == 202
     job_id = scan_resp.json()["job_id"]
 
-    events = await collect_job_sse(async_client, job_id)
-    assert events[0][0] == "started"
-    assert events[-1][0] == "completed"
-    assert events[-1][1]["data"]["file_count"] == 3
+    scan_job = await wait_for_job_via_events(server_app, job_id)
+    assert scan_job["status"] == "completed"
+    assert scan_job["workspace_id"] == ws_id
+    assert scan_job["result"]["file_count"] == 3
 
     jobs_resp = await async_client.get("/api/v1/jobs")
     assert jobs_resp.status_code == 200
@@ -100,6 +108,6 @@ async def test_api_v1_error_responses(async_client: AsyncClient, tmp_path: Path)
     assert r2.status_code == 400
     assert r2.json()["code"] == ErrorCode.WORKSPACE_INVALID_PATH.value
 
-    r3 = await async_client.get("/api/v1/jobs/job_missing/events")
+    r3 = await async_client.get("/api/v1/jobs/job_missing")
     assert r3.status_code == 404
     assert r3.json()["code"] == ErrorCode.JOB_NOT_FOUND.value

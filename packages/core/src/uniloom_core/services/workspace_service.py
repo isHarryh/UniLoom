@@ -159,7 +159,6 @@ class WorkspaceService:
                     version_tag=params.version_tag,
                 )
                 result: dict[str, Any] = {
-                    "workspace_id": workspace_id,
                     "snapshot_id": snapshot.id,
                     "file_count": snapshot.metadata.get("file_count", 0),
                     "folder_count": snapshot.metadata.get("folder_count", 0),
@@ -180,6 +179,7 @@ class WorkspaceService:
                 title=f"Scan workspace '{handle.store.config.name}'",
                 runner=_runner,
                 exclusive_keys={handle.pipeline_job_key},
+                workspace_id=workspace_id,
             )
             return ScanWorkspaceResult(
                 job_id=job_info.id,

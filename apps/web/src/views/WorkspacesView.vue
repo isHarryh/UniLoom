@@ -8,6 +8,7 @@ import { useRouter } from "vue-router";
 import { extractErrorMessage, type WorkspaceSummary } from "@/api/client";
 import OpenWorkspaceDialog from "@/components/OpenWorkspaceDialog.vue";
 import { type RecentWorkspaceItem, usePreferencesStore } from "@/stores/preferences";
+import { useRealtimeStore } from "@/stores/realtime";
 import { useWorkspacesStore } from "@/stores/workspaces";
 
 const { t } = useI18n();
@@ -15,12 +16,14 @@ const router = useRouter();
 
 const workspacesStore = useWorkspacesStore();
 const preferences = usePreferencesStore();
+const realtimeStore = useRealtimeStore();
 
 const { workspaces, loadingList } = storeToRefs(workspacesStore);
 const { recentWorkspaces } = storeToRefs(preferences);
 
 const dialogVisible = ref(false);
 const reopeningDir = ref<string | null>(null);
+const closingWorkspaceId = ref<string | null>(null);
 
 async function loadList(): Promise<void> {
   try {
@@ -38,6 +41,9 @@ function enterWorkspace(workspace: WorkspaceSummary): void {
 }
 
 async function handleCloseWorkspace(workspace: WorkspaceSummary): Promise<void> {
+  if (closingWorkspaceId.value !== null || realtimeStore.isWorkspaceBusy(workspace.id)) {
+    return;
+  }
   try {
     await ElMessageBox.confirm(
       t("workspaces.closeConfirmMessage", { name: workspace.name }),
@@ -52,11 +58,14 @@ async function handleCloseWorkspace(workspace: WorkspaceSummary): Promise<void> 
     return;
   }
 
+  closingWorkspaceId.value = workspace.id;
   try {
     await workspacesStore.closeWorkspace(workspace.id);
     ElMessage.success(t("workspaces.closedToast", { name: workspace.name }));
   } catch (error) {
     ElMessage.error(extractErrorMessage(error, t("common.unknownError")));
+  } finally {
+    closingWorkspaceId.value = null;
   }
 }
 
@@ -159,9 +168,27 @@ onMounted(() => {
               <el-button size="small" type="primary" plain @click="enterWorkspace(row)">
                 {{ t("workspaces.enterButton") }}
               </el-button>
-              <el-button size="small" type="danger" link @click="handleCloseWorkspace(row)">
-                {{ t("workspaces.closeButton") }}
-              </el-button>
+              <el-tooltip
+                :disabled="!realtimeStore.isWorkspaceBusy(row.id)"
+                :content="t('workspaces.closeDisabledBusy')"
+                placement="top"
+              >
+                <span>
+                  <el-button
+                    size="small"
+                    type="danger"
+                    link
+                    :loading="closingWorkspaceId === row.id"
+                    :disabled="
+                      realtimeStore.isWorkspaceBusy(row.id) ||
+                      (closingWorkspaceId !== null && closingWorkspaceId !== row.id)
+                    "
+                    @click="handleCloseWorkspace(row)"
+                  >
+                    {{ t("workspaces.closeButton") }}
+                  </el-button>
+                </span>
+              </el-tooltip>
             </div>
           </template>
         </el-table-column>

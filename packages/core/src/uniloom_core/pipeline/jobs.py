@@ -1,6 +1,6 @@
 # Copyright (c) 2024-2026, Harry Huang
 # @ BSD 3-Clause License
-"""Protocol-agnostic asynchronous job manager with progress tracking and event streaming."""
+"""Protocol-agnostic asynchronous job manager with progress tracking and unified event streaming."""
 
 from __future__ import annotations
 
@@ -14,23 +14,45 @@ from typing import Any
 from loguru import logger
 
 from uniloom_core.errors import ErrorCode, UniLoomError
-from uniloom_core.models.jobs import JobEvent, JobEventKind, JobInfo, JobStatus
+from uniloom_core.models.jobs import (
+    EventsSnapshotPayload,
+    GlobalStreamPayload,
+    HeartbeatPayload,
+    JobEventKind,
+    JobInfo,
+    JobsCleanedPayload,
+    JobStatus,
+    JobUpdatePayload,
+    StreamEventKind,
+)
 
-JobRunner = Callable[["JobContext"], Awaitable[dict[str, Any] | None]]
+type JobRunner = Callable[[JobContext], Awaitable[dict[str, Any] | None]]
+type StreamMessage = tuple[StreamEventKind, GlobalStreamPayload]
 
 _MAX_PROGRESS_SAMPLES = 10
+_MAX_WARNINGS = 200
 _TERMINAL_STATUSES = frozenset({JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED})
 
 
 class _ManagedJob:
-    def __init__(self, job_id: str, title: str, exclusive_keys: set[str]) -> None:
+    def __init__(
+        self,
+        job_id: str,
+        title: str,
+        exclusive_keys: set[str],
+        broadcast: Callable[[StreamEventKind, GlobalStreamPayload], None],
+        *,
+        workspace_id: str | None = None,
+    ) -> None:
         self.id = job_id
+        self.workspace_id = workspace_id
         self.title = title
         self.exclusive_keys = set(exclusive_keys)
         self.status = JobStatus.PENDING
         self.message = ""
         self.done: float | None = None
         self.total: float | None = None
+        self.warnings: list[str] = []
         self.error: str | None = None
         self.error_code: ErrorCode | None = None
         self.result: dict[str, Any] = {}
@@ -39,8 +61,7 @@ class _ManagedJob:
         self.finished_at: datetime | None = None
 
         self._samples: deque[tuple[float, float]] = deque(maxlen=_MAX_PROGRESS_SAMPLES)
-        self._history: list[JobEvent] = []
-        self._subscribers: set[asyncio.Queue[JobEvent | None]] = set()
+        self._broadcast = broadcast
         self._task: asyncio.Task[None] | None = None
 
     @property
@@ -81,48 +102,53 @@ class _ManagedJob:
         if percent is not None:
             self._samples.append((time.monotonic(), percent))
 
-    def emit(
+    def _emit(self, kind: JobEventKind, *, warning: str | None = None) -> None:
+        self._broadcast(
+            StreamEventKind.JOB_UPDATE,
+            JobUpdatePayload(
+                event_kind=kind,
+                job=self.to_info(),
+                warning=warning,
+                timestamp=datetime.now(UTC),
+            ),
+        )
+
+    def emit_progress(self, kind: JobEventKind, *, message: str | None = None) -> None:
+        if self.is_finished:
+            return
+        warning_text: str | None = None
+        if kind == JobEventKind.WARNING:
+            if message:
+                warning_text = message
+                if len(self.warnings) < _MAX_WARNINGS:
+                    self.warnings.append(message)
+        elif message is not None:
+            self.message = message
+        self._emit(kind, warning=warning_text)
+
+    def finish(
         self,
+        status: JobStatus,
         kind: JobEventKind,
         *,
-        message: str | None = None,
+        message: str,
+        result: dict[str, Any] | None = None,
+        error: str | None = None,
         error_code: ErrorCode | None = None,
-        data: dict[str, Any] | None = None,
-        allow_when_finished: bool = False,
-    ) -> JobEvent | None:
-        if self.is_finished and not allow_when_finished:
-            return None
-
-        if message is not None and kind != JobEventKind.WARNING:
-            self.message = message
-
-        event = JobEvent(
-            job_id=self.id,
-            kind=kind,
-            message=message if message is not None else self.message,
-            done=self.done,
-            total=self.total,
-            progress_percent=self.progress_percent,
-            eta_seconds=self.compute_eta(),
-            error_code=error_code or self.error_code,
-            data=data or {},
-            timestamp=datetime.now(UTC),
-        )
-        if kind == JobEventKind.PROGRESS and self._history and self._history[-1].kind == JobEventKind.PROGRESS:
-            self._history[-1] = event
-        else:
-            self._history.append(event)
-        for queue in list(self._subscribers):
-            queue.put_nowait(event)
-        return event
-
-    def close_subscribers(self) -> None:
-        for queue in list(self._subscribers):
-            queue.put_nowait(None)
+    ) -> None:
+        self.status = status
+        self.finished_at = datetime.now(UTC)
+        self.message = message
+        if result is not None:
+            self.result = result
+        self.error = error
+        self.error_code = error_code
+        self._emit(kind)
 
     def to_info(self) -> JobInfo:
         return JobInfo(
             id=self.id,
+            workspace_id=self.workspace_id,
             title=self.title,
             status=self.status,
             message=self.message,
@@ -130,6 +156,7 @@ class _ManagedJob:
             total=self.total,
             progress_percent=self.progress_percent,
             eta_seconds=self.compute_eta(),
+            warnings=list(self.warnings),
             error=self.error,
             error_code=self.error_code,
             result=dict(self.result),
@@ -153,30 +180,37 @@ class JobContext:
     def update_progress(self, done: float, total: float, *, message: str | None = None) -> None:
         """Updates job progress counters and broadcasts a `progress` event."""
         self._job.record_progress(done, total)
-        self._job.emit(JobEventKind.PROGRESS, message=message)
+        self._job.emit_progress(JobEventKind.PROGRESS, message=message)
 
     def update_message(self, message: str) -> None:
         """Updates the status message and broadcasts a `progress` event."""
-        self._job.emit(JobEventKind.PROGRESS, message=message)
+        self._job.emit_progress(JobEventKind.PROGRESS, message=message)
 
-    def warn(self, message: str, *, data: dict[str, Any] | None = None) -> None:
+    def warn(self, message: str) -> None:
         """Emits a non-fatal `warning` event without overwriting the job status message."""
         logger.warning("Job '{}': {}", self._job.id, message)
-        self._job.emit(JobEventKind.WARNING, message=message, data=data)
+        self._job.emit_progress(JobEventKind.WARNING, message=message)
 
 
 class JobManager:
-    """Coordinates background jobs with mutual exclusion and protocol-agnostic event streams."""
+    """Coordinates background jobs with mutual exclusion and unified global event streaming."""
 
     def __init__(self) -> None:
         self._jobs: dict[str, _ManagedJob] = {}
+        self._global_subscribers: set[asyncio.Queue[StreamMessage | None]] = set()
         self._counter = 0
+        self._is_shut_down = False
 
     def _require_job(self, job_id: str) -> _ManagedJob:
         job = self._jobs.get(job_id)
         if job is None:
             raise UniLoomError(ErrorCode.JOB_NOT_FOUND, f"Job not found: {job_id}", details={"job_id": job_id})
         return job
+
+    def _broadcast(self, kind: StreamEventKind, payload: GlobalStreamPayload) -> None:
+        message: StreamMessage = (kind, payload)
+        for queue in list(self._global_subscribers):
+            queue.put_nowait(message)
 
     def reject_if_active(self, key_prefix: str, *, action: str) -> None:
         """Raises `JOB_CONFLICT` if any unfinished job holds an exclusive key starting with `key_prefix`."""
@@ -194,8 +228,12 @@ class JobManager:
         title: str,
         runner: JobRunner,
         exclusive_keys: set[str] | None = None,
+        workspace_id: str | None = None,
     ) -> JobInfo:
-        """Registers and starts a background job, raising `JOB_CONFLICT` on overlapping exclusive keys."""
+        """Registers and starts a background job, raising `JOB_CONFLICT` on shutdown or key conflicts."""
+        if self._is_shut_down:
+            raise UniLoomError(ErrorCode.JOB_CONFLICT, "Job manager is shutting down")
+
         keys = set(exclusive_keys or set())
 
         if keys:
@@ -212,7 +250,13 @@ class JobManager:
 
         self._counter += 1
         job_id = f"job_{self._counter}"
-        job = _ManagedJob(job_id=job_id, title=title, exclusive_keys=keys)
+        job = _ManagedJob(
+            job_id=job_id,
+            title=title,
+            exclusive_keys=keys,
+            broadcast=self._broadcast,
+            workspace_id=workspace_id,
+        )
         self._jobs[job_id] = job
         job._task = asyncio.create_task(self._execute(job, runner), name=f"uniloom-{job_id}")
         logger.info("Submitted job '{}' ({})", job_id, title)
@@ -221,54 +265,40 @@ class JobManager:
     async def _execute(self, job: _ManagedJob, runner: JobRunner) -> None:
         job.status = JobStatus.RUNNING
         job.started_at = datetime.now(UTC)
-        job.emit(JobEventKind.STARTED, message="Job started")
+        job.emit_progress(JobEventKind.STARTED, message="Job started")
         ctx = JobContext(job)
 
         try:
             result = await runner(ctx)
-            job.result = result or {}
-            job.status = JobStatus.COMPLETED
-            job.finished_at = datetime.now(UTC)
-            job.emit(
+            job.finish(
+                JobStatus.COMPLETED,
                 JobEventKind.COMPLETED,
                 message=job.message or "Job completed",
-                data=job.result,
-                allow_when_finished=True,
+                result=result or {},
             )
             logger.info("Job '{}' completed", job.id)
         except asyncio.CancelledError:
-            job.status = JobStatus.CANCELLED
-            job.finished_at = datetime.now(UTC)
-            job.emit(JobEventKind.CANCELLED, message="Job cancelled", allow_when_finished=True)
+            job.finish(JobStatus.CANCELLED, JobEventKind.CANCELLED, message="Job cancelled")
             logger.info("Job '{}' cancelled", job.id)
             raise
         except UniLoomError as exc:
-            job.status = JobStatus.FAILED
-            job.finished_at = datetime.now(UTC)
-            job.error = exc.message
-            job.error_code = exc.code
-            job.emit(
+            job.finish(
+                JobStatus.FAILED,
                 JobEventKind.FAILED,
                 message=exc.message,
+                error=exc.message,
                 error_code=exc.code,
-                data=exc.details,
-                allow_when_finished=True,
             )
             logger.error("Job '{}' failed ({}): {}", job.id, exc.code.value, exc.message)
         except Exception as exc:
-            job.status = JobStatus.FAILED
-            job.finished_at = datetime.now(UTC)
-            job.error = str(exc)
-            job.error_code = ErrorCode.INTERNAL_ERROR
-            job.emit(
+            job.finish(
+                JobStatus.FAILED,
                 JobEventKind.FAILED,
                 message=str(exc),
+                error=str(exc),
                 error_code=ErrorCode.INTERNAL_ERROR,
-                allow_when_finished=True,
             )
             logger.opt(exception=exc).error("Job '{}' failed unexpectedly", job.id)
-        finally:
-            job.close_subscribers()
 
     def get_job(self, job_id: str) -> JobInfo:
         """Returns the current `JobInfo` for a job ID or raises `JOB_NOT_FOUND`."""
@@ -290,44 +320,49 @@ class JobManager:
         return job.to_info()
 
     def cleanup_completed(self) -> int:
-        """Removes finished jobs from the in-memory registry and returns the removed count."""
+        """Removes finished jobs from the in-memory registry and broadcasts cleanup notifications."""
         finished_ids = [job_id for job_id, job in self._jobs.items() if job.is_finished]
         for job_id in finished_ids:
             del self._jobs[job_id]
+        if finished_ids:
+            self._broadcast(
+                StreamEventKind.JOBS_CLEANED,
+                JobsCleanedPayload(removed_ids=finished_ids, timestamp=datetime.now(UTC)),
+            )
         logger.info("Cleaned up {} finished jobs", len(finished_ids))
         return len(finished_ids)
 
-    def subscribe(self, job_id: str) -> AsyncGenerator[JobEvent, None]:
-        """Validates `job_id` eagerly and returns an async generator over historical and live events."""
-        job = self._require_job(job_id)
+    async def subscribe_all(
+        self,
+        *,
+        heartbeat_interval: float = 5.0,
+    ) -> AsyncGenerator[StreamMessage, None]:
+        """Streams an initial job snapshot followed by live job updates, cleanup events, and heartbeats."""
+        queue: asyncio.Queue[StreamMessage | None] = asyncio.Queue()
+        if not self._is_shut_down:
+            self._global_subscribers.add(queue)
+        snapshot = EventsSnapshotPayload(jobs=self.list_jobs(), timestamp=datetime.now(UTC))
 
-        async def _stream() -> AsyncGenerator[JobEvent, None]:
-            queue: asyncio.Queue[JobEvent | None] = asyncio.Queue()
-            is_finished = job.is_finished
-            history = list(job._history)
+        try:
+            yield (StreamEventKind.SNAPSHOT, snapshot)
+            if self._is_shut_down:
+                return
 
-            if not is_finished:
-                job._subscribers.add(queue)
-
-            try:
-                for event in history:
-                    yield event
-
-                if is_finished:
-                    return
-
-                while True:
-                    item = await queue.get()
-                    if item is None:
-                        break
-                    yield item
-            finally:
-                job._subscribers.discard(queue)
-
-        return _stream()
+            while True:
+                try:
+                    item = await asyncio.wait_for(queue.get(), timeout=heartbeat_interval)
+                except TimeoutError:
+                    yield (StreamEventKind.HEARTBEAT, HeartbeatPayload(timestamp=datetime.now(UTC)))
+                    continue
+                if item is None:
+                    break
+                yield item
+        finally:
+            self._global_subscribers.discard(queue)
 
     async def shutdown(self) -> None:
-        """Cancels active background tasks and marks cancelled pending jobs as terminal."""
+        """Cancels active background tasks, marks pending jobs cancelled, and closes global stream subscribers."""
+        self._is_shut_down = True
         active = [(job, job._task) for job in self._jobs.values() if job._task is not None and not job._task.done()]
         for _, task in active:
             task.cancel()
@@ -336,7 +371,7 @@ class JobManager:
 
         for job, _ in active:
             if not job.is_finished:
-                job.status = JobStatus.CANCELLED
-                job.finished_at = datetime.now(UTC)
-                job.emit(JobEventKind.CANCELLED, message="Job cancelled", allow_when_finished=True)
-                job.close_subscribers()
+                job.finish(JobStatus.CANCELLED, JobEventKind.CANCELLED, message="Job cancelled")
+
+        for queue in list(self._global_subscribers):
+            queue.put_nowait(None)

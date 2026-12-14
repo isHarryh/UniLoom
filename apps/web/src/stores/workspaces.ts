@@ -1,8 +1,14 @@
 import { defineStore } from "pinia";
 import { ref } from "vue";
 import {
+  type AddMountInput,
   apiClient,
+  type IndexSnapshotInput,
+  type IndexSnapshotResult,
+  type MountConfig,
   type OpenWorkspaceInput,
+  type ScanWorkspaceInput,
+  type ScanWorkspaceResult,
   type SnapshotRecord,
   unwrapApiResponse,
   type WorkspaceSummary,
@@ -59,16 +65,20 @@ export const useWorkspacesStore = defineStore("workspaces", () => {
     unwrapApiResponse(result);
     workspaces.value = workspaces.value.filter((item) => item.id !== workspaceId);
     if (currentWorkspace.value?.id === workspaceId) {
+      detailRequestId++;
       currentWorkspace.value = null;
       currentSnapshots.value = [];
+      loadingDetail.value = false;
       detailState.value = "idle";
     }
   }
 
-  async function fetchWorkspaceDetail(workspaceId: string): Promise<WorkspaceSummary | null> {
+  async function loadWorkspaceDetail(workspaceId: string, silent: boolean): Promise<WorkspaceSummary | null> {
     const requestId = ++detailRequestId;
-    loadingDetail.value = true;
-    detailState.value = "loading";
+    if (!silent) {
+      loadingDetail.value = true;
+      detailState.value = "loading";
+    }
     try {
       const [wsRes, snapRes] = await Promise.all([
         apiClient.GET("/api/v1/workspaces/{workspace_id}", {
@@ -99,17 +109,83 @@ export const useWorkspacesStore = defineStore("workspaces", () => {
       upsertWorkspace(workspace);
       return workspace;
     } catch (error) {
-      if (requestId === detailRequestId) {
+      if (requestId === detailRequestId && !silent) {
         currentWorkspace.value = null;
         currentSnapshots.value = [];
         detailState.value = "error";
       }
-      throw error;
+      if (!silent) {
+        throw error;
+      }
+      return null;
     } finally {
       if (requestId === detailRequestId) {
         loadingDetail.value = false;
       }
     }
+  }
+
+  async function fetchWorkspaceDetail(workspaceId: string): Promise<WorkspaceSummary | null> {
+    return loadWorkspaceDetail(workspaceId, false);
+  }
+
+  async function refreshWorkspaceQuietly(workspaceId: string): Promise<void> {
+    if (currentWorkspace.value?.id === workspaceId) {
+      await loadWorkspaceDetail(workspaceId, true);
+      return;
+    }
+
+    try {
+      const listRes = await apiClient.GET("/api/v1/workspaces");
+      if (listRes.response.ok && listRes.data !== undefined) {
+        workspaces.value = listRes.data;
+      }
+    } catch {
+      // Keep the existing list intact on transient background refresh errors.
+    }
+  }
+
+  async function addMount(workspaceId: string, input: AddMountInput): Promise<MountConfig> {
+    const result = await apiClient.POST("/api/v1/workspaces/{workspace_id}/mounts", {
+      params: { path: { workspace_id: workspaceId } },
+      body: input,
+    });
+    const created = unwrapApiResponse(result);
+    await refreshWorkspaceQuietly(workspaceId);
+    return created;
+  }
+
+  async function removeMount(workspaceId: string, mountId: string): Promise<void> {
+    const result = await apiClient.DELETE("/api/v1/workspaces/{workspace_id}/mounts/{mount_id}", {
+      params: { path: { workspace_id: workspaceId, mount_id: mountId } },
+    });
+    unwrapApiResponse(result);
+    await refreshWorkspaceQuietly(workspaceId);
+  }
+
+  async function scanWorkspace(workspaceId: string, input: ScanWorkspaceInput): Promise<ScanWorkspaceResult> {
+    const result = await apiClient.POST("/api/v1/workspaces/{workspace_id}/snapshots/scan", {
+      params: { path: { workspace_id: workspaceId } },
+      body: input,
+    });
+    return unwrapApiResponse(result);
+  }
+
+  async function indexSnapshot(workspaceId: string, input?: IndexSnapshotInput): Promise<IndexSnapshotResult> {
+    const result = await apiClient.POST("/api/v1/workspaces/{workspace_id}/snapshots/index", {
+      params: { path: { workspace_id: workspaceId } },
+      body: input ?? {},
+    });
+    return unwrapApiResponse(result);
+  }
+
+  async function activateSnapshot(workspaceId: string, snapshotId: string): Promise<SnapshotRecord> {
+    const result = await apiClient.POST("/api/v1/workspaces/{workspace_id}/snapshots/{snapshot_id}/activate", {
+      params: { path: { workspace_id: workspaceId, snapshot_id: snapshotId } },
+    });
+    const activated = unwrapApiResponse(result);
+    await refreshWorkspaceQuietly(workspaceId);
+    return activated;
   }
 
   return {
@@ -123,5 +199,11 @@ export const useWorkspacesStore = defineStore("workspaces", () => {
     openWorkspace,
     closeWorkspace,
     fetchWorkspaceDetail,
+    refreshWorkspaceQuietly,
+    addMount,
+    removeMount,
+    scanWorkspace,
+    indexSnapshot,
+    activateSnapshot,
   };
 });

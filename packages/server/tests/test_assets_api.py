@@ -4,7 +4,7 @@
 
 from pathlib import Path
 
-from conftest import collect_job_sse
+from conftest import wait_for_job_via_events
 from fastapi import FastAPI
 from httpx import AsyncClient
 from uniloom_core.errors import ErrorCode
@@ -71,6 +71,7 @@ async def test_api_v1_plugins_probe_and_bind(
 
 
 async def test_api_v1_standalone_index_containers_objects_and_dependencies(
+    server_app: FastAPI,
     async_client: AsyncClient,
     tmp_path: Path,
     unity_base_bundles: Path,
@@ -80,18 +81,20 @@ async def test_api_v1_standalone_index_containers_objects_and_dependencies(
     # Scan without auto_index, then invoke standalone POST /snapshots/index.
     scan_resp = await async_client.post(f"/api/v1/workspaces/{ws_id}/snapshots/scan", json={"label": "api-base"})
     assert scan_resp.status_code == 202
-    scan_events = await collect_job_sse(async_client, scan_resp.json()["job_id"])
-    assert scan_events[-1][0] == "completed"
-    snap_id = scan_events[-1][1]["data"]["snapshot_id"]
+    scan_job = await wait_for_job_via_events(server_app, scan_resp.json()["job_id"])
+    assert scan_job["status"] == "completed"
+    assert scan_job["workspace_id"] == ws_id
+    snap_id = scan_job["result"]["snapshot_id"]
 
     idx_resp = await async_client.post(
         f"/api/v1/workspaces/{ws_id}/snapshots/index",
         json={"snapshot_id": snap_id},
     )
     assert idx_resp.status_code == 202
-    idx_events = await collect_job_sse(async_client, idx_resp.json()["job_id"])
-    assert idx_events[-1][0] == "completed"
-    assert idx_events[-1][1]["data"]["indexed_containers"] == 4
+    idx_job = await wait_for_job_via_events(server_app, idx_resp.json()["job_id"])
+    assert idx_job["status"] == "completed"
+    assert idx_job["workspace_id"] == ws_id
+    assert idx_job["result"]["indexed_containers"] == 4
 
     containers_resp = await async_client.get(f"/api/v1/workspaces/{ws_id}/containers")
     assert containers_resp.status_code == 200
@@ -106,7 +109,6 @@ async def test_api_v1_standalone_index_containers_objects_and_dependencies(
     assert deps_resp.status_code == 200
     assert any(edge["target_vpath"] == "shared_tex.ab" for edge in deps_resp.json()["outgoing"])
 
-    # Missing snapshot returns 404 SNAPSHOT_NOT_FOUND.
     missing_snap = await async_client.post(
         f"/api/v1/workspaces/{ws_id}/snapshots/index",
         json={"snapshot_id": "snap-missing"},
@@ -116,6 +118,7 @@ async def test_api_v1_standalone_index_containers_objects_and_dependencies(
 
 
 async def test_api_v1_preview_openapi_and_batch_export(
+    server_app: FastAPI,
     async_client: AsyncClient,
     tmp_path: Path,
     unity_base_bundles: Path,
@@ -130,7 +133,7 @@ async def test_api_v1_preview_openapi_and_batch_export(
         json={"label": "api-media", "auto_index": True},
     )
     assert scan_resp.status_code == 202
-    assert (await collect_job_sse(async_client, scan_resp.json()["job_id"]))[-1][0] == "completed"
+    assert (await wait_for_job_via_events(server_app, scan_resp.json()["job_id"]))["status"] == "completed"
 
     assets_resp = await async_client.get(f"/api/v1/workspaces/{ws_id}/assets", params={"query": "checker"})
     assert assets_resp.status_code == 200
@@ -174,7 +177,8 @@ async def test_api_v1_preview_openapi_and_batch_export(
         json={"output_dir": str(out_dir), "asset_ids": [img_asset_id]},
     )
     assert exp_resp.status_code == 202
-    exp_events = await collect_job_sse(async_client, exp_resp.json()["job_id"])
-    assert exp_events[-1][0] == "completed"
-    assert exp_events[-1][1]["data"]["exported_files"] == 1
+    exp_job = await wait_for_job_via_events(server_app, exp_resp.json()["job_id"])
+    assert exp_job["status"] == "completed"
+    assert exp_job["workspace_id"] == ws_id
+    assert exp_job["result"]["exported_files"] == 1
     assert (out_dir / "image" / "checker_rgba.png").is_file()

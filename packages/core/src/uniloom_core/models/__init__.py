@@ -27,7 +27,17 @@ from uniloom_core.models.domain import (
     SnapshotSourceType,
     VfsEntryType,
 )
-from uniloom_core.models.jobs import JobEvent, JobEventKind, JobInfo, JobStatus
+from uniloom_core.models.jobs import (
+    EventsSnapshotPayload,
+    GlobalStreamPayload,
+    HeartbeatPayload,
+    JobEventKind,
+    JobInfo,
+    JobsCleanedPayload,
+    JobStatus,
+    JobUpdatePayload,
+    StreamEventKind,
+)
 from uniloom_core.models.plugins import PluginInfo, ProbeResult, SetWorkspacePluginInput
 from uniloom_core.models.vfs import (
     PaginatedResult,
@@ -56,14 +66,18 @@ __all__ = [
     "ContainerRecord",
     "ContainerStatus",
     "ContainerType",
+    "EventsSnapshotPayload",
     "ExportAssetsInput",
     "ExportAssetsResult",
+    "GlobalStreamPayload",
+    "HeartbeatPayload",
     "IndexSnapshotInput",
     "IndexSnapshotResult",
-    "JobEvent",
     "JobEventKind",
     "JobInfo",
     "JobStatus",
+    "JobUpdatePayload",
+    "JobsCleanedPayload",
     "LogicalAssetDetail",
     "LogicalAssetListInput",
     "LogicalAssetMemberRecord",
@@ -81,6 +95,7 @@ __all__ = [
     "SetWorkspacePluginInput",
     "SnapshotRecord",
     "SnapshotSourceType",
+    "StreamEventKind",
     "VfsEntryType",
     "VfsListInput",
     "VfsNodeItem",

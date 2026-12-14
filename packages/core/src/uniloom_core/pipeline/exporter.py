@@ -177,7 +177,7 @@ async def export_logical_assets(
         source_path = store.resolve_blob_path(loc[0], loc[1], mount_roots=mount_roots) if loc is not None else None
         if source_path is None:
             failed_assets += len(group_assets)
-            job_ctx.warn(f"Missing source mount for export: '{vpath}'", data={"vpath": vpath})
+            job_ctx.warn(f"Missing source mount for export: '{vpath}'")
             done += len(group_assets)
             job_ctx.update_progress(done, progress_total, message=f"Exported {done}/{total} asset(s)")
             continue
@@ -196,13 +196,13 @@ async def export_logical_assets(
             skipped_duplicates += skipped
             for aid, err_msg in errors:
                 failed_assets += 1
-                job_ctx.warn(f"Failed to export asset {aid}: {err_msg}", data={"asset_id": aid, "vpath": vpath})
+                job_ctx.warn(f"Failed to export asset {aid}: {err_msg}")
         except Exception as exc:
             failed_assets += len(group_assets)
             logger.opt(exception=exc).warning(
                 "Failed exporting container '{}' with handler '{}'", vpath, plugin_id or "built-in"
             )
-            job_ctx.warn(f"Failed to export container '{vpath}': {exc}", data={"vpath": vpath})
+            job_ctx.warn(f"Failed to export container '{vpath}': {exc}")
 
         done += len(group_assets)
         job_ctx.update_progress(done, progress_total, message=f"Exported {done}/{total} asset(s)")

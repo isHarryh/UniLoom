@@ -102,10 +102,7 @@ async def index_snapshot(
             local_file = store.resolve_blob_path(item.mount_id, item.local_path, mount_roots=mount_roots)
             if local_file is None:
                 failed_containers += 1
-                job_ctx.warn(
-                    f"Mount unavailable for '{item.vpath}'",
-                    data={"vpath": item.vpath, "mount_id": item.mount_id, "local_path": item.local_path},
-                )
+                job_ctx.warn(f"Mount unavailable for '{item.vpath}'")
             else:
                 try:
                     content_sha256 = item.sha256
@@ -130,7 +127,7 @@ async def index_snapshot(
                             chunk_entries.append((item, content_sha256, None))
                 except OSError as exc:
                     failed_containers += 1
-                    job_ctx.warn(f"Failed to read source file '{item.vpath}': {exc}", data={"vpath": item.vpath})
+                    job_ctx.warn(f"Failed to read source file '{item.vpath}': {exc}")
 
             job_ctx.update_progress(idx, progress_total, message=f"Processed {idx}/{total_files}: {item.vpath}")
 
@@ -149,10 +146,7 @@ async def index_snapshot(
             bindings.append((item.virtual_file_id, container.id))
             if container.status == ContainerStatus.FAILED:
                 failed_containers += 1
-                job_ctx.warn(
-                    f"Container parse failed for '{item.vpath}': {container.error_message}",
-                    data={"vpath": item.vpath, "container_id": container.id},
-                )
+                job_ctx.warn(f"Container parse failed for '{item.vpath}': {container.error_message}")
                 continue
 
             if container.id not in seen_container_ids:
@@ -166,10 +160,7 @@ async def index_snapshot(
                 logger.opt(exception=exc).warning(
                     "Handler '{}' failed assembling '{}'", plugin_id or "built-in", item.vpath
                 )
-                job_ctx.warn(
-                    f"Logical asset assembly failed for '{item.vpath}': {exc}",
-                    data={"vpath": item.vpath, "container_id": container.id},
-                )
+                job_ctx.warn(f"Logical asset assembly failed for '{item.vpath}': {exc}")
             else:
                 logical_assets.extend(assembled)
 
