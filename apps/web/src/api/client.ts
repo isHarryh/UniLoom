@@ -16,6 +16,10 @@ export type LogicalAssetDetail = components["schemas"]["LogicalAssetDetail"];
 export type PaginatedLogicalAssets = components["schemas"]["PaginatedResult_LogicalAssetRecord_"];
 export type ExportAssetsInput = components["schemas"]["ExportAssetsInput"];
 export type ExportAssetsResult = components["schemas"]["ExportAssetsResult"];
+export type VfsNodeItem = components["schemas"]["VfsNodeItem"];
+export type VfsTreeNode = components["schemas"]["VfsTreeNode"];
+export type VfsSearchField = components["schemas"]["VfsSearchField"];
+export type PaginatedVfsNodes = components["schemas"]["PaginatedResult_VfsNodeItem_"];
 export type JobInfo = components["schemas"]["JobInfo"];
 export type JobStatus = components["schemas"]["JobStatus"];
 

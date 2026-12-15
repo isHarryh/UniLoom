@@ -12,16 +12,19 @@ export interface RecentWorkspaceItem {
 }
 
 export const MIN_ASSET_PREVIEW_WIDTH = 320;
+export const MIN_VFS_TREE_WIDTH = 220;
 
 const THEME_KEY = "uniloom.theme";
 const SIDEBAR_MODE_KEY = "uniloom.sidebar_mode";
 const ASSET_PREVIEW_WIDTH_KEY = "uniloom.asset_preview_width";
+const VFS_TREE_WIDTH_KEY = "uniloom.vfs_tree_width";
 const RECENT_KEY = "uniloom.recent_workspaces";
 const MAX_RECENT_ITEMS = 10;
 const DEFAULT_ASSET_PREVIEW_WIDTH = 420;
+const DEFAULT_VFS_TREE_WIDTH = 280;
 
-function clampAssetPreviewWidth(width: number): number {
-  return Math.max(MIN_ASSET_PREVIEW_WIDTH, Math.round(width));
+function clampMinWidth(width: number, minWidth: number): number {
+  return Math.max(minWidth, Math.round(width));
 }
 
 function loadThemeMode(): ThemeMode {
@@ -40,16 +43,16 @@ function loadSidebarMode(): SidebarMode {
   return "auto";
 }
 
-function loadAssetPreviewWidth(): number {
-  const saved = safeGetStorage(ASSET_PREVIEW_WIDTH_KEY);
+function loadWidthPreference(storageKey: string, defaultWidth: number, minWidth: number): number {
+  const saved = safeGetStorage(storageKey);
   if (!saved) {
-    return DEFAULT_ASSET_PREVIEW_WIDTH;
+    return defaultWidth;
   }
   const parsed = Number(saved);
   if (!Number.isFinite(parsed)) {
-    return DEFAULT_ASSET_PREVIEW_WIDTH;
+    return defaultWidth;
   }
-  return clampAssetPreviewWidth(parsed);
+  return clampMinWidth(parsed, minWidth);
 }
 
 function loadRecentWorkspaces(): RecentWorkspaceItem[] {
@@ -80,7 +83,10 @@ export const usePreferencesStore = defineStore("preferences", () => {
   const locale = ref<AppLocale>(i18n.global.locale.value as AppLocale);
   const themeMode = ref<ThemeMode>(loadThemeMode());
   const sidebarMode = ref<SidebarMode>(loadSidebarMode());
-  const assetPreviewWidth = ref<number>(loadAssetPreviewWidth());
+  const assetPreviewWidth = ref<number>(
+    loadWidthPreference(ASSET_PREVIEW_WIDTH_KEY, DEFAULT_ASSET_PREVIEW_WIDTH, MIN_ASSET_PREVIEW_WIDTH),
+  );
+  const vfsTreeWidth = ref<number>(loadWidthPreference(VFS_TREE_WIDTH_KEY, DEFAULT_VFS_TREE_WIDTH, MIN_VFS_TREE_WIDTH));
   const recentWorkspaces = ref<RecentWorkspaceItem[]>(loadRecentWorkspaces());
   const mediaQuery = window.matchMedia("(prefers-color-scheme: dark)");
   const systemPrefersDark = ref<boolean>(mediaQuery.matches);
@@ -127,9 +133,18 @@ export const usePreferencesStore = defineStore("preferences", () => {
     if (!Number.isFinite(width)) {
       return;
     }
-    const clamped = clampAssetPreviewWidth(width);
+    const clamped = clampMinWidth(width, MIN_ASSET_PREVIEW_WIDTH);
     assetPreviewWidth.value = clamped;
     safeSetStorage(ASSET_PREVIEW_WIDTH_KEY, String(clamped));
+  }
+
+  function setVfsTreeWidth(width: number): void {
+    if (!Number.isFinite(width)) {
+      return;
+    }
+    const clamped = clampMinWidth(width, MIN_VFS_TREE_WIDTH);
+    vfsTreeWidth.value = clamped;
+    safeSetStorage(VFS_TREE_WIDTH_KEY, String(clamped));
   }
 
   function persistRecent(): void {
@@ -181,12 +196,14 @@ export const usePreferencesStore = defineStore("preferences", () => {
     themeMode,
     sidebarMode,
     assetPreviewWidth,
+    vfsTreeWidth,
     recentWorkspaces,
     init,
     setLocale,
     setThemeMode,
     setSidebarMode,
     setAssetPreviewWidth,
+    setVfsTreeWidth,
     recordRecentWorkspace,
     removeRecentWorkspace,
     clearRecentWorkspaces,

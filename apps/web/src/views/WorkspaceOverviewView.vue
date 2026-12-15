@@ -90,6 +90,14 @@ async function handleIndexSnapshot(snapshotId: string): Promise<void> {
   }
 }
 
+function browseSnapshotFiles(snapshotId: string): void {
+  void router.push({
+    name: "workspace-files",
+    params: { workspaceId: props.workspaceId },
+    query: { snapshot: snapshotId },
+  });
+}
+
 function browseSnapshotAssets(snapshotId: string): void {
   void router.push({
     name: "workspace-assets",
@@ -322,9 +330,12 @@ watch(
               {{ formatDateTime(row.created_at, locale) }}
             </template>
           </el-table-column>
-          <el-table-column :label="t('overview.snapshotColumns.actions')" width="235" align="right">
+          <el-table-column :label="t('overview.snapshotColumns.actions')" width="285" align="right">
             <template #default="{ row }">
               <div class="flex items-center justify-end gap-2">
+                <el-button link type="primary" size="small" @click="browseSnapshotFiles(row.id)">
+                  {{ t("overview.browseFilesButton") }}
+                </el-button>
                 <el-button v-if="row.indexed_at" link type="success" size="small" @click="browseSnapshotAssets(row.id)">
                   {{ t("overview.browseAssetsButton") }}
                 </el-button>

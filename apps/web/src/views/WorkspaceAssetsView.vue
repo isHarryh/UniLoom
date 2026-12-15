@@ -143,6 +143,23 @@ function resolveDefaultSnapshotId(snapshots: SnapshotRecord[]): string | null {
   return snapshots[0]?.id ?? null;
 }
 
+function readRouteQuerySearch(): string {
+  return typeof route.query.q === "string" ? route.query.q.trim() : "";
+}
+
+function clearRouteQuerySearch(): void {
+  if (route.query.q === undefined) {
+    return;
+  }
+  const nextQuery = { ...route.query };
+  delete nextQuery.q;
+  void router.replace({
+    name: "workspace-assets",
+    params: { workspaceId: props.workspaceId },
+    query: nextQuery,
+  });
+}
+
 function clearSearchTimer(): void {
   if (searchTimer !== null) {
     clearTimeout(searchTimer);
@@ -262,6 +279,7 @@ function applySearchImmediately(): void {
   const next = searchInput.value.trim();
   if (appliedQuery.value !== next) {
     appliedQuery.value = next;
+    clearRouteQuerySearch();
     reloadFromFirstPage();
   }
 }
@@ -323,17 +341,36 @@ watch(searchInput, (value) => {
   searchTimer = setTimeout(() => {
     searchTimer = null;
     appliedQuery.value = trimmed;
+    clearRouteQuerySearch();
     reloadFromFirstPage();
   }, SEARCH_DEBOUNCE_MS);
 });
 
 watch(
+  () => route.query.q,
+  (raw) => {
+    if (typeof raw !== "string") {
+      return;
+    }
+    const next = raw.trim();
+    if (next === appliedQuery.value) {
+      return;
+    }
+    clearSearchTimer();
+    searchInput.value = next;
+    appliedQuery.value = next;
+    reloadFromFirstPage();
+  },
+);
+
+watch(
   () => props.workspaceId,
   (id) => {
     clearSearchTimer();
+    const initialQuery = readRouteQuerySearch();
     selectedSnapshotId.value = null;
-    searchInput.value = "";
-    appliedQuery.value = "";
+    searchInput.value = initialQuery;
+    appliedQuery.value = initialQuery;
     selectedType.value = "";
     currentPage.value = 1;
     clearSelection();

@@ -4,6 +4,7 @@ import {
   Collection,
   Connection,
   Expand,
+  Files,
   Fold,
   FolderOpened,
   Monitor,
@@ -93,6 +94,9 @@ const activeWorkspaceName = computed<string>(() => {
 const activeMenu = computed<string>(() => route.path);
 
 const activeWorkspaceSectionLabel = computed<string | null>(() => {
+  if (route.name === "workspace-files") {
+    return t("nav.files");
+  }
   if (route.name === "workspace-assets") {
     return t("nav.assets");
   }
@@ -270,6 +274,12 @@ onUnmounted(() => {
               <el-icon><Odometer /></el-icon>
               <template #title>
                 <span>{{ t("nav.overview") }}</span>
+              </template>
+            </el-menu-item>
+            <el-menu-item :index="`/workspaces/${activeWorkspaceId}/files`">
+              <el-icon><Files /></el-icon>
+              <template #title>
+                <span>{{ t("nav.files") }}</span>
               </template>
             </el-menu-item>
             <el-menu-item :index="`/workspaces/${activeWorkspaceId}/assets`">
