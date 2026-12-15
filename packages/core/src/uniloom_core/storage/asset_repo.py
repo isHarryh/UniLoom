@@ -25,6 +25,7 @@ from uniloom_core.models.assets import (
     LogicalAssetMemberRecord,
     LogicalAssetRecord,
     LogicalAssetType,
+    ObjectClassSummary,
     ObjectDependenciesResult,
     ObjectDependencyEdge,
 )
@@ -325,6 +326,7 @@ class AssetRepositoryMixin:
         snapshot_id: str,
         status: ContainerStatus | None,
         container_type: ContainerType | None,
+        query: str = "",
         offset: int,
         limit: int,
     ) -> tuple[list[ContainerRecord], int]:
@@ -337,8 +339,15 @@ class AssetRepositoryMixin:
         if container_type is not None:
             clauses.append("c.container_type = ?")
             params.append(container_type.value)
+        if query:
+            clauses.append("vf.path LIKE ? ESCAPE '\\'")
+            params.append(f"%{escape_like(query)}%")
         where_sql = " AND ".join(clauses)
-        from_sql = "snapshot_containers sc JOIN containers c ON c.id = sc.container_id"
+        from_sql = (
+            "snapshot_containers sc "
+            "JOIN virtual_files vf ON vf.id = sc.virtual_file_id "
+            "JOIN containers c ON c.id = sc.container_id"
+        )
 
         async with self._lock:
             conn = self._require_conn()
@@ -353,9 +362,7 @@ class AssetRepositoryMixin:
                     {cols},
                     sc.virtual_file_id, vf.path AS vpath,
                     (SELECT COUNT(*) FROM asset_objects ao WHERE ao.container_id = c.id) AS object_count
-                FROM snapshot_containers sc
-                JOIN virtual_files vf ON vf.id = sc.virtual_file_id
-                JOIN containers c ON c.id = sc.container_id
+                FROM {from_sql}
                 WHERE {where_sql}
                 ORDER BY vf.path ASC
                 LIMIT ? OFFSET ?
@@ -364,6 +371,36 @@ class AssetRepositoryMixin:
             ) as cur:
                 rows = await cur.fetchall()
             return [self._row_to_container(r) for r in rows], total
+
+    async def list_asset_object_classes(
+        self,
+        *,
+        snapshot_id: str,
+        container_id: int | None = None,
+    ) -> list[ObjectClassSummary]:
+        """Lists distinct native object class names with counts in a snapshot or container."""
+        clauses: list[str] = []
+        params: list[Any] = [snapshot_id]
+        if container_id is not None:
+            clauses.append("ao.container_id = ?")
+            params.append(container_id)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                f"""
+                SELECT ao.class_name, COUNT(*) AS count
+                FROM (SELECT DISTINCT container_id FROM snapshot_containers WHERE snapshot_id = ?) sc
+                JOIN asset_objects ao ON ao.container_id = sc.container_id
+                {where_sql}
+                GROUP BY ao.class_name
+                ORDER BY count DESC, ao.class_name ASC
+                """,
+                params,
+            ) as cur:
+                rows = await cur.fetchall()
+            return [ObjectClassSummary(class_name=str(r["class_name"]), count=int(r["count"])) for r in rows]
 
     async def list_asset_objects(
         self,

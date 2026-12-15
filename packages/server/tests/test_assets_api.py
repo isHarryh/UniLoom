@@ -100,6 +100,29 @@ async def test_api_v1_standalone_index_containers_objects_and_dependencies(
     assert containers_resp.status_code == 200
     assert containers_resp.json()["total"] == 4
 
+    filtered_containers = await async_client.get(
+        f"/api/v1/workspaces/{ws_id}/containers",
+        params={"query": "shared_tex"},
+    )
+    assert filtered_containers.status_code == 200
+    assert filtered_containers.json()["total"] == 1
+    shared_container_id = filtered_containers.json()["items"][0]["id"]
+
+    classes_resp = await async_client.get(f"/api/v1/workspaces/{ws_id}/objects/classes")
+    assert classes_resp.status_code == 200
+    class_counts = {item["class_name"]: item["count"] for item in classes_resp.json()}
+    assert class_counts["Material"] == 1
+    assert class_counts["Texture2D"] >= 1
+
+    scoped_classes = await async_client.get(
+        f"/api/v1/workspaces/{ws_id}/objects/classes",
+        params={"container_id": shared_container_id},
+    )
+    assert scoped_classes.status_code == 200
+    scoped_names = {item["class_name"] for item in scoped_classes.json()}
+    assert "Texture2D" in scoped_names
+    assert "Material" not in scoped_names
+
     objects_resp = await async_client.get(f"/api/v1/workspaces/{ws_id}/objects", params={"class_name": "Material"})
     assert objects_resp.status_code == 200
     assert objects_resp.json()["total"] == 1

@@ -344,6 +344,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/workspaces/{workspace_id}/objects/classes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Object Classes
+         * @description Lists distinct native object classes and counts within a snapshot or container.
+         */
+        get: operations["list_object_classes_api_v1_workspaces__workspace_id__objects_classes_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/workspaces/{workspace_id}/objects/{object_id}/dependencies": {
         parameters: {
             query?: never;
@@ -881,6 +901,16 @@ export interface components {
              * @default 0
              */
             priority: number;
+        };
+        /**
+         * ObjectClassSummary
+         * @description Distinct native object class name and occurrence count within a snapshot or container.
+         */
+        ObjectClassSummary: {
+            /** Class Name */
+            class_name: string;
+            /** Count */
+            count: number;
         };
         /**
          * ObjectDependenciesResult
@@ -1561,6 +1591,7 @@ export interface operations {
                 snapshot_id?: string | null;
                 status?: components["schemas"]["ContainerStatus"] | null;
                 container_type?: components["schemas"]["ContainerType"] | null;
+                query?: string;
                 offset?: number;
                 limit?: number;
             };
@@ -1719,6 +1750,40 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PaginatedResult_AssetObjectRecord_"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_object_classes_api_v1_workspaces__workspace_id__objects_classes_get: {
+        parameters: {
+            query?: {
+                snapshot_id?: string | null;
+                container_id?: number | null;
+            };
+            header?: never;
+            path: {
+                workspace_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ObjectClassSummary"][];
                 };
             };
             /** @description Validation Error */

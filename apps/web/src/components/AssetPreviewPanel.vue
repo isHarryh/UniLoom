@@ -22,6 +22,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   retry: [];
   exportSingle: [asset: LogicalAssetDetail];
+  inspectObject: [objectId: number];
   close: [];
 }>();
 
@@ -422,6 +423,13 @@ onUnmounted(() => {
             <el-table-column :label="t('assets.detail.memberColumns.size')" width="85" align="right">
               <template #default="{ row }">
                 {{ formatBytes(row.object.byte_size) }}
+              </template>
+            </el-table-column>
+            <el-table-column :label="t('assets.detail.memberColumns.actions')" width="72" align="center" fixed="right">
+              <template #default="{ row }">
+                <el-button link type="primary" size="small" @click="emit('inspectObject', row.object.id)">
+                  {{ t("assets.detail.memberInspect") }}
+                </el-button>
               </template>
             </el-table-column>
           </el-table>

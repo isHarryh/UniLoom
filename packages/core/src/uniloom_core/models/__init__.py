@@ -18,6 +18,8 @@ from uniloom_core.models.assets import (
     LogicalAssetMemberRecord,
     LogicalAssetRecord,
     LogicalAssetType,
+    ObjectClassListInput,
+    ObjectClassSummary,
     ObjectDependenciesResult,
     ObjectDependencyEdge,
 )
@@ -84,6 +86,8 @@ __all__ = [
     "LogicalAssetRecord",
     "LogicalAssetType",
     "MountConfig",
+    "ObjectClassListInput",
+    "ObjectClassSummary",
     "ObjectDependenciesResult",
     "ObjectDependencyEdge",
     "OpenWorkspaceInput",

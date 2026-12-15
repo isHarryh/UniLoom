@@ -22,6 +22,8 @@ from uniloom_core.models.assets import (
     LogicalAssetDetail,
     LogicalAssetListInput,
     LogicalAssetRecord,
+    ObjectClassListInput,
+    ObjectClassSummary,
     ObjectDependenciesResult,
 )
 from uniloom_core.models.vfs import PaginatedResult
@@ -121,10 +123,24 @@ class AssetService:
             snapshot_id=snapshot_id,
             status=data.status,
             container_type=data.container_type,
+            query=data.query.strip(),
             offset=data.offset,
             limit=data.limit,
         )
         return PaginatedResult.from_page(items, total=total, offset=data.offset, limit=data.limit)
+
+    async def list_object_classes(
+        self,
+        workspace_id: str,
+        data: ObjectClassListInput,
+    ) -> list[ObjectClassSummary]:
+        """Lists distinct native object classes and counts in a snapshot or container."""
+        handle = self._registry.require(workspace_id)
+        snapshot_id = await handle.resolve_snapshot_id(data.snapshot_id)
+        return await handle.db.list_asset_object_classes(
+            snapshot_id=snapshot_id,
+            container_id=data.container_id,
+        )
 
     async def list_objects(
         self,

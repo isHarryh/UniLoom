@@ -92,6 +92,13 @@ class ObjectDependenciesResult(BaseModel):
     incoming: list[ObjectDependencyEdge] = Field(default_factory=list)
 
 
+class ObjectClassSummary(BaseModel):
+    """Distinct native object class name and occurrence count within a snapshot or container."""
+
+    class_name: str
+    count: int
+
+
 class LogicalAssetRecord(BaseModel):
     """Snapshot-scoped logical asset summary."""
 
@@ -142,8 +149,16 @@ class ContainerListInput(BaseModel):
     snapshot_id: str | None = None
     status: ContainerStatus | None = None
     container_type: ContainerType | None = None
+    query: str = ""
     offset: int = Field(default=0, ge=0)
     limit: int = Field(default=100, ge=1, le=1000)
+
+
+class ObjectClassListInput(BaseModel):
+    """Input parameters for listing distinct native object classes in a snapshot or container."""
+
+    snapshot_id: str | None = None
+    container_id: int | None = None
 
 
 class AssetObjectListInput(BaseModel):

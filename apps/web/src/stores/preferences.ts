@@ -13,15 +13,18 @@ export interface RecentWorkspaceItem {
 
 export const MIN_ASSET_PREVIEW_WIDTH = 320;
 export const MIN_VFS_TREE_WIDTH = 220;
+export const MIN_OBJECT_DETAIL_WIDTH = 340;
 
 const THEME_KEY = "uniloom.theme";
 const SIDEBAR_MODE_KEY = "uniloom.sidebar_mode";
 const ASSET_PREVIEW_WIDTH_KEY = "uniloom.asset_preview_width";
 const VFS_TREE_WIDTH_KEY = "uniloom.vfs_tree_width";
+const OBJECT_DETAIL_WIDTH_KEY = "uniloom.object_detail_width";
 const RECENT_KEY = "uniloom.recent_workspaces";
 const MAX_RECENT_ITEMS = 10;
 const DEFAULT_ASSET_PREVIEW_WIDTH = 420;
 const DEFAULT_VFS_TREE_WIDTH = 280;
+const DEFAULT_OBJECT_DETAIL_WIDTH = 460;
 
 function clampMinWidth(width: number, minWidth: number): number {
   return Math.max(minWidth, Math.round(width));
@@ -87,6 +90,9 @@ export const usePreferencesStore = defineStore("preferences", () => {
     loadWidthPreference(ASSET_PREVIEW_WIDTH_KEY, DEFAULT_ASSET_PREVIEW_WIDTH, MIN_ASSET_PREVIEW_WIDTH),
   );
   const vfsTreeWidth = ref<number>(loadWidthPreference(VFS_TREE_WIDTH_KEY, DEFAULT_VFS_TREE_WIDTH, MIN_VFS_TREE_WIDTH));
+  const objectDetailWidth = ref<number>(
+    loadWidthPreference(OBJECT_DETAIL_WIDTH_KEY, DEFAULT_OBJECT_DETAIL_WIDTH, MIN_OBJECT_DETAIL_WIDTH),
+  );
   const recentWorkspaces = ref<RecentWorkspaceItem[]>(loadRecentWorkspaces());
   const mediaQuery = window.matchMedia("(prefers-color-scheme: dark)");
   const systemPrefersDark = ref<boolean>(mediaQuery.matches);
@@ -147,6 +153,15 @@ export const usePreferencesStore = defineStore("preferences", () => {
     safeSetStorage(VFS_TREE_WIDTH_KEY, String(clamped));
   }
 
+  function setObjectDetailWidth(width: number): void {
+    if (!Number.isFinite(width)) {
+      return;
+    }
+    const clamped = clampMinWidth(width, MIN_OBJECT_DETAIL_WIDTH);
+    objectDetailWidth.value = clamped;
+    safeSetStorage(OBJECT_DETAIL_WIDTH_KEY, String(clamped));
+  }
+
   function persistRecent(): void {
     safeSetStorage(RECENT_KEY, JSON.stringify(recentWorkspaces.value));
   }
@@ -194,9 +209,11 @@ export const usePreferencesStore = defineStore("preferences", () => {
     locale,
     elLocale,
     themeMode,
+    isDark,
     sidebarMode,
     assetPreviewWidth,
     vfsTreeWidth,
+    objectDetailWidth,
     recentWorkspaces,
     init,
     setLocale,
@@ -204,6 +221,7 @@ export const usePreferencesStore = defineStore("preferences", () => {
     setSidebarMode,
     setAssetPreviewWidth,
     setVfsTreeWidth,
+    setObjectDetailWidth,
     recordRecentWorkspace,
     removeRecentWorkspace,
     clearRecentWorkspaces,

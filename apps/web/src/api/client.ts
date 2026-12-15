@@ -20,6 +20,15 @@ export type VfsNodeItem = components["schemas"]["VfsNodeItem"];
 export type VfsTreeNode = components["schemas"]["VfsTreeNode"];
 export type VfsSearchField = components["schemas"]["VfsSearchField"];
 export type PaginatedVfsNodes = components["schemas"]["PaginatedResult_VfsNodeItem_"];
+export type ContainerStatus = components["schemas"]["ContainerStatus"];
+export type ContainerType = components["schemas"]["ContainerType"];
+export type ContainerRecord = components["schemas"]["ContainerRecord"];
+export type PaginatedContainers = components["schemas"]["PaginatedResult_ContainerRecord_"];
+export type AssetObjectRecord = components["schemas"]["AssetObjectRecord"];
+export type PaginatedAssetObjects = components["schemas"]["PaginatedResult_AssetObjectRecord_"];
+export type ObjectClassSummary = components["schemas"]["ObjectClassSummary"];
+export type ObjectDependencyEdge = components["schemas"]["ObjectDependencyEdge"];
+export type ObjectDependenciesResult = components["schemas"]["ObjectDependenciesResult"];
 export type JobInfo = components["schemas"]["JobInfo"];
 export type JobStatus = components["schemas"]["JobStatus"];
 

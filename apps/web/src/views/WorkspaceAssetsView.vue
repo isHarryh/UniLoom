@@ -318,6 +318,21 @@ function goToOverview(): void {
   void router.push({ name: "workspace-overview", params: { workspaceId: props.workspaceId } });
 }
 
+function handleInspectMemberObject(objectId: number): void {
+  const query: Record<string, string> = {
+    tab: "objects",
+    object: String(objectId),
+  };
+  if (selectedSnapshotId.value) {
+    query.snapshot = selectedSnapshotId.value;
+  }
+  void router.push({
+    name: "workspace-inspector",
+    params: { workspaceId: props.workspaceId },
+    query,
+  });
+}
+
 const onNarrowMediaChange = (event: MediaQueryListEvent): void => {
   isNarrowViewport.value = event.matches;
   listPanelSize.value = undefined;
@@ -685,6 +700,7 @@ onUnmounted(() => {
                 :export-disabled="workspaceBusy"
                 @retry="activeAssetId !== null && loadAssetDetail(activeAssetId)"
                 @export-single="openSingleExportDialog"
+                @inspect-object="handleInspectMemberObject"
               />
             </el-splitter-panel>
           </el-splitter>
@@ -708,6 +724,7 @@ onUnmounted(() => {
               @close="drawerVisible = false"
               @retry="activeAssetId !== null && loadAssetDetail(activeAssetId)"
               @export-single="openSingleExportDialog"
+              @inspect-object="handleInspectMemberObject"
             />
           </el-drawer>
         </div>

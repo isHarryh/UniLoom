@@ -18,6 +18,8 @@ from uniloom_core.models import (
     LogicalAssetDetail,
     LogicalAssetListInput,
     LogicalAssetRecord,
+    ObjectClassListInput,
+    ObjectClassSummary,
     ObjectDependenciesResult,
     PaginatedResult,
 )
@@ -55,6 +57,16 @@ async def list_objects(
 ) -> PaginatedResult[AssetObjectRecord]:
     """Lists native objects in a snapshot with optional filters and pagination."""
     return await ctx.assets.list_objects(workspace_id, params)
+
+
+@router.get("/objects/classes")
+async def list_object_classes(
+    workspace_id: str,
+    params: Annotated[ObjectClassListInput, Query()],
+    ctx: AppCtxDep,
+) -> list[ObjectClassSummary]:
+    """Lists distinct native object classes and counts within a snapshot or container."""
+    return await ctx.assets.list_object_classes(workspace_id, params)
 
 
 @router.get("/objects/{object_id}/dependencies")
