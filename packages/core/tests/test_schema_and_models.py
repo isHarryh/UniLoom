@@ -55,13 +55,13 @@ async def test_migration_is_idempotent_and_creates_expected_tables(tmp_path: Pat
 
     async with (
         aiosqlite.connect(db_path) as conn,
-        conn.execute("SELECT name, type FROM sqlite_master WHERE type IN ('table', 'index')") as cur,
+        conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'") as cur,
     ):
-        rows = [(str(row[0]), str(row[1])) for row in await cur.fetchall()]
-
-    tables = {name for name, kind in rows if kind == "table" and not name.startswith("sqlite_") and "_fts_" not in name}
-    indexes = {name for name, kind in rows if kind == "index"}
-    assert "idx_vf_snapshot_name" not in indexes
+        tables = {
+            str(row[0])
+            for row in await cur.fetchall()
+            if not str(row[0]).startswith("sqlite_") and "_fts_" not in str(row[0])
+        }
 
     assert tables == {
         "schema_migrations",
@@ -100,25 +100,37 @@ async def test_local_blobs_reuse_hash_deduplicate_objects_and_reset_on_change(tm
 
         files = await db.list_snapshot_files_for_indexing("snap-1")
         assert len(files) == 2
-        for item in files:
-            await db.update_blob_sha256(item.blob_id, "same-sha256-digest")
 
         # Bind both virtual files to the same content-addressed container (built-in mode: plugin_id=None).
-        container, objs = await db.save_parsed_container(
-            content_sha256="same-sha256-digest",
+        saved = await db.save_indexed_batch(
+            blob_sha256_updates=[(item.blob_id, "same-sha256-digest") for item in files],
             plugin_id=None,
-            parsed=ParsedContainerResult(
-                container_type=ContainerType.UNITY_AB,
-                status=ContainerStatus.OK,
-                objects=[ParsedObjectData(cab_name="cab-1", path_id=10, class_name="Texture2D", name="shared_tex")],
-            ),
+            parsed_items=[
+                (
+                    "same-sha256-digest",
+                    ParsedContainerResult(
+                        container_type=ContainerType.UNITY_AB,
+                        status=ContainerStatus.OK,
+                        objects=[
+                            ParsedObjectData(cab_name="cab-1", path_id=10, class_name="Texture2D", name="shared_tex")
+                        ],
+                    ),
+                )
+            ],
         )
+        container, objs = saved["same-sha256-digest"]
         assert container.plugin_id is None
-        reused_container, _ = await db.save_parsed_container(
-            content_sha256="same-sha256-digest",
+        reused = await db.save_indexed_batch(
+            blob_sha256_updates=[],
             plugin_id=None,
-            parsed=ParsedContainerResult(container_type=ContainerType.UNITY_AB, status=ContainerStatus.OK),
+            parsed_items=[
+                (
+                    "same-sha256-digest",
+                    ParsedContainerResult(container_type=ContainerType.UNITY_AB, status=ContainerStatus.OK),
+                )
+            ],
         )
+        reused_container, _ = reused["same-sha256-digest"]
         assert reused_container.id == container.id
         await db.replace_snapshot_index(
             snapshot_id="snap-1",
@@ -154,30 +166,30 @@ async def test_local_blobs_reuse_hash_deduplicate_objects_and_reset_on_change(tm
         assert len(listed_objs) == 1
         assert listed_objs[0].source_vpath == "a.ab"
 
-        # Verify logical asset search: short LIKE escapes, quoted FTS5, NUL-byte safety, and previewable filter.
+        # Verify logical asset search: short LIKE escapes, quoted FTS5, NUL-byte safety, and asset type filter.
         pct_items, pct_total = await db.list_logical_assets(
-            snapshot_id="snap-1", asset_type=None, previewable=True, query="%", offset=0, limit=10
+            snapshot_id="snap-1", asset_type=None, query="%", offset=0, limit=10
         )
         assert pct_total == 1
         assert pct_items[0].asset_key == "k1"
 
         quote_items, quote_total = await db.list_logical_assets(
-            snapshot_id="snap-1", asset_type=None, previewable=None, query='"100%"', offset=0, limit=10
+            snapshot_id="snap-1", asset_type=None, query='"100%"', offset=0, limit=10
         )
         assert quote_total == 1
         assert quote_items[0].asset_key == "k1"
 
         nul_items, nul_total = await db.list_logical_assets(
-            snapshot_id="snap-1", asset_type=None, previewable=None, query="abc\x00def", offset=0, limit=10
+            snapshot_id="snap-1", asset_type=None, query="abc\x00def", offset=0, limit=10
         )
         assert nul_total == 0
         assert nul_items == []
 
-        non_prev, non_prev_total = await db.list_logical_assets(
-            snapshot_id="snap-1", asset_type=None, previewable=False, query="", offset=0, limit=10
+        mesh_items, mesh_total = await db.list_logical_assets(
+            snapshot_id="snap-1", asset_type=LogicalAssetType.MESH, query="", offset=0, limit=10
         )
-        assert non_prev_total == 1
-        assert non_prev[0].asset_key == "k2"
+        assert mesh_total == 1
+        assert mesh_items[0].asset_key == "k2"
 
         # Re-scanning with identical (size, mtime_ns) preserves sha256; changing mtime_ns clears it.
         await db.write_local_snapshot(

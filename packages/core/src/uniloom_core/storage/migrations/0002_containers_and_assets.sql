@@ -78,9 +78,6 @@ CREATE TABLE IF NOT EXISTS logical_assets (
 CREATE INDEX IF NOT EXISTS idx_logical_assets_snapshot_type
     ON logical_assets (snapshot_id, asset_type, display_path, id);
 
-CREATE INDEX IF NOT EXISTS idx_logical_assets_snapshot_previewable
-    ON logical_assets (snapshot_id, previewable);
-
 CREATE TABLE IF NOT EXISTS logical_asset_members (
     logical_asset_id INTEGER NOT NULL REFERENCES logical_assets (id) ON DELETE CASCADE,
     object_id INTEGER NOT NULL REFERENCES asset_objects (id) ON DELETE CASCADE,

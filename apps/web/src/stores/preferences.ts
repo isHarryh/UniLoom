@@ -4,15 +4,25 @@ import { type AppLocale, ELEMENT_PLUS_LOCALES, i18n, LOCALE_STORAGE_KEY } from "
 import { safeGetStorage, safeSetStorage } from "@/utils/storage";
 
 export type ThemeMode = "system" | "light" | "dark";
+export type SidebarMode = "auto" | "expanded" | "collapsed";
 
 export interface RecentWorkspaceItem {
   workspace_dir: string;
   name: string;
 }
 
+export const MIN_ASSET_PREVIEW_WIDTH = 320;
+
 const THEME_KEY = "uniloom.theme";
+const SIDEBAR_MODE_KEY = "uniloom.sidebar_mode";
+const ASSET_PREVIEW_WIDTH_KEY = "uniloom.asset_preview_width";
 const RECENT_KEY = "uniloom.recent_workspaces";
 const MAX_RECENT_ITEMS = 10;
+const DEFAULT_ASSET_PREVIEW_WIDTH = 420;
+
+function clampAssetPreviewWidth(width: number): number {
+  return Math.max(MIN_ASSET_PREVIEW_WIDTH, Math.round(width));
+}
 
 function loadThemeMode(): ThemeMode {
   const saved = safeGetStorage(THEME_KEY);
@@ -20,6 +30,26 @@ function loadThemeMode(): ThemeMode {
     return saved;
   }
   return "system";
+}
+
+function loadSidebarMode(): SidebarMode {
+  const saved = safeGetStorage(SIDEBAR_MODE_KEY);
+  if (saved === "auto" || saved === "expanded" || saved === "collapsed") {
+    return saved;
+  }
+  return "auto";
+}
+
+function loadAssetPreviewWidth(): number {
+  const saved = safeGetStorage(ASSET_PREVIEW_WIDTH_KEY);
+  if (!saved) {
+    return DEFAULT_ASSET_PREVIEW_WIDTH;
+  }
+  const parsed = Number(saved);
+  if (!Number.isFinite(parsed)) {
+    return DEFAULT_ASSET_PREVIEW_WIDTH;
+  }
+  return clampAssetPreviewWidth(parsed);
 }
 
 function loadRecentWorkspaces(): RecentWorkspaceItem[] {
@@ -49,6 +79,8 @@ function loadRecentWorkspaces(): RecentWorkspaceItem[] {
 export const usePreferencesStore = defineStore("preferences", () => {
   const locale = ref<AppLocale>(i18n.global.locale.value as AppLocale);
   const themeMode = ref<ThemeMode>(loadThemeMode());
+  const sidebarMode = ref<SidebarMode>(loadSidebarMode());
+  const assetPreviewWidth = ref<number>(loadAssetPreviewWidth());
   const recentWorkspaces = ref<RecentWorkspaceItem[]>(loadRecentWorkspaces());
   const mediaQuery = window.matchMedia("(prefers-color-scheme: dark)");
   const systemPrefersDark = ref<boolean>(mediaQuery.matches);
@@ -84,6 +116,20 @@ export const usePreferencesStore = defineStore("preferences", () => {
     themeMode.value = next;
     safeSetStorage(THEME_KEY, next);
     applyTheme();
+  }
+
+  function setSidebarMode(next: SidebarMode): void {
+    sidebarMode.value = next;
+    safeSetStorage(SIDEBAR_MODE_KEY, next);
+  }
+
+  function setAssetPreviewWidth(width: number): void {
+    if (!Number.isFinite(width)) {
+      return;
+    }
+    const clamped = clampAssetPreviewWidth(width);
+    assetPreviewWidth.value = clamped;
+    safeSetStorage(ASSET_PREVIEW_WIDTH_KEY, String(clamped));
   }
 
   function persistRecent(): void {
@@ -133,10 +179,14 @@ export const usePreferencesStore = defineStore("preferences", () => {
     locale,
     elLocale,
     themeMode,
+    sidebarMode,
+    assetPreviewWidth,
     recentWorkspaces,
     init,
     setLocale,
     setThemeMode,
+    setSidebarMode,
+    setAssetPreviewWidth,
     recordRecentWorkspace,
     removeRecentWorkspace,
     clearRecentWorkspaces,

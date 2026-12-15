@@ -10,6 +10,12 @@ export type ScanWorkspaceInput = components["schemas"]["ScanWorkspaceInput"];
 export type ScanWorkspaceResult = components["schemas"]["ScanWorkspaceResult"];
 export type IndexSnapshotInput = components["schemas"]["IndexSnapshotInput"];
 export type IndexSnapshotResult = components["schemas"]["IndexSnapshotResult"];
+export type LogicalAssetType = components["schemas"]["LogicalAssetType"];
+export type LogicalAssetRecord = components["schemas"]["LogicalAssetRecord"];
+export type LogicalAssetDetail = components["schemas"]["LogicalAssetDetail"];
+export type PaginatedLogicalAssets = components["schemas"]["PaginatedResult_LogicalAssetRecord_"];
+export type ExportAssetsInput = components["schemas"]["ExportAssetsInput"];
+export type ExportAssetsResult = components["schemas"]["ExportAssetsResult"];
 export type JobInfo = components["schemas"]["JobInfo"];
 export type JobStatus = components["schemas"]["JobStatus"];
 
@@ -64,28 +70,48 @@ export function extractErrorMessage(error: unknown, fallback: string): string {
   return fallback;
 }
 
+export function getAssetPreviewUrl(workspaceId: string, assetId: number): string {
+  return `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/assets/${assetId}/preview`;
+}
+
+function buildApiErrorFromPayload(payload: unknown, status?: number): ApiRequestError {
+  const statusFallback = status ? `HTTP ${status}` : "";
+  if (payload && typeof payload === "object") {
+    const typed = payload as UniLoomErrorPayload;
+    const code = typeof typed.code === "string" && typed.code.length > 0 ? typed.code : undefined;
+    if (typeof typed.message === "string" && typed.message.length > 0) {
+      return new ApiRequestError(typed.message, code);
+    }
+    if (typeof typed.detail === "string" && typed.detail.length > 0) {
+      return new ApiRequestError(typed.detail, code);
+    }
+    if (Array.isArray(typed.detail) && typed.detail.length > 0) {
+      const first = typed.detail[0] as { msg?: unknown } | undefined;
+      if (typeof first?.msg === "string" && first.msg.length > 0) {
+        return new ApiRequestError(first.msg, code);
+      }
+    }
+    return new ApiRequestError(statusFallback, code);
+  }
+  return new ApiRequestError(statusFallback);
+}
+
+export async function parseErrorResponse(response: Response): Promise<ApiRequestError> {
+  const contentType = response.headers.get("content-type") ?? "";
+  if (contentType.includes("application/json")) {
+    try {
+      const payload: unknown = await response.json();
+      return buildApiErrorFromPayload(payload, response.status);
+    } catch {
+      return new ApiRequestError(`HTTP ${response.status}`);
+    }
+  }
+  return new ApiRequestError(`HTTP ${response.status}`);
+}
+
 export function unwrapApiResponse<T>(result: { data?: T; error?: unknown; response: Response }): T {
   if (result.data !== undefined && result.response.ok) {
     return result.data;
   }
-
-  const payload = result.error as UniLoomErrorPayload | undefined;
-  if (payload && typeof payload === "object") {
-    const code = typeof payload.code === "string" && payload.code.length > 0 ? payload.code : undefined;
-    if (typeof payload.message === "string" && payload.message.length > 0) {
-      throw new ApiRequestError(payload.message, code);
-    }
-    if (typeof payload.detail === "string" && payload.detail.length > 0) {
-      throw new ApiRequestError(payload.detail, code);
-    }
-    if (Array.isArray(payload.detail) && payload.detail.length > 0) {
-      const first = payload.detail[0] as { msg?: unknown } | undefined;
-      if (typeof first?.msg === "string" && first.msg.length > 0) {
-        throw new ApiRequestError(first.msg, code);
-      }
-    }
-    throw new ApiRequestError("", code);
-  }
-
-  throw new ApiRequestError("");
+  throw buildApiErrorFromPayload(result.error, result.response.status);
 }

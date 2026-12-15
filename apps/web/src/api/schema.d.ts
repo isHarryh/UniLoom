@@ -1428,7 +1428,6 @@ export interface operations {
             query?: {
                 snapshot_id?: string | null;
                 asset_type?: components["schemas"]["LogicalAssetType"] | null;
-                previewable?: boolean | null;
                 query?: string;
                 offset?: number;
                 limit?: number;

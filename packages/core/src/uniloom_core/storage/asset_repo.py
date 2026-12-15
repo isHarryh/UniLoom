@@ -121,15 +121,6 @@ class AssetRepositoryMixin:
                 for row in rows
             ]
 
-    async def update_blob_sha256(self, blob_id: int, sha256: str) -> None:
-        """Persists a computed content SHA-256 hash onto a blob row."""
-        now_iso = datetime.now(UTC).isoformat()
-        async with self._lock, self._transaction() as conn:
-            await conn.execute(
-                "UPDATE blobs SET sha256 = ?, updated_at = ? WHERE id = ?",
-                (sha256, now_iso, blob_id),
-            )
-
     async def get_container_by_hash(
         self,
         content_sha256: str,
@@ -139,20 +130,6 @@ class AssetRepositoryMixin:
         async with self._lock:
             conn = self._require_conn()
             return await self._fetch_container_by_hash(conn, content_sha256, plugin_id)
-
-    async def save_parsed_container(
-        self,
-        *,
-        content_sha256: str,
-        plugin_id: str | None,
-        parsed: ParsedContainerResult,
-    ) -> tuple[ContainerRecord, list[AssetObjectRecord]]:
-        """Atomically persists a parsed container with its native objects and dependency edges."""
-        async with self._lock, self._transaction() as conn:
-            existing = await self._fetch_container_by_hash(conn, content_sha256, plugin_id)
-            if existing is not None:
-                return existing
-            return await self._insert_parsed_container(conn, content_sha256, _plugin_id_to_db(plugin_id), parsed)
 
     async def save_indexed_batch(
         self,
@@ -584,7 +561,6 @@ class AssetRepositoryMixin:
         *,
         snapshot_id: str,
         asset_type: LogicalAssetType | None,
-        previewable: bool | None,
         query: str,
     ) -> tuple[str, str, str, list[Any]] | None:
         use_fts = len(query) >= 3
@@ -613,9 +589,6 @@ class AssetRepositoryMixin:
         if asset_type is not None:
             clauses.append(f"{alias}asset_type = ?")
             params.append(asset_type.value)
-        if previewable is not None:
-            clauses.append(f"{alias}previewable = ?")
-            params.append(1 if previewable else 0)
 
         return from_sql, " AND ".join(clauses), alias, params
 
@@ -624,7 +597,6 @@ class AssetRepositoryMixin:
         *,
         snapshot_id: str,
         asset_type: LogicalAssetType | None,
-        previewable: bool | None,
         query: str,
         offset: int,
         limit: int,
@@ -633,7 +605,6 @@ class AssetRepositoryMixin:
         built = self._build_logical_assets_query(
             snapshot_id=snapshot_id,
             asset_type=asset_type,
-            previewable=previewable,
             query=query,
         )
         if built is None:
@@ -713,7 +684,6 @@ class AssetRepositoryMixin:
                 built = self._build_logical_assets_query(
                     snapshot_id=snapshot_id,
                     asset_type=asset_type,
-                    previewable=None,
                     query=query,
                 )
                 if built is None:

@@ -13,7 +13,24 @@ export function formatDateTime(iso: string, locale: string, dateStyle: "short" |
   }).format(date);
 }
 
-export function formatEta(seconds: number): string {
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) {
+    return "-";
+  }
+  if (bytes < 1024) {
+    return `${Math.trunc(bytes)} B`;
+  }
+  const units = ["KB", "MB", "GB", "TB"];
+  let value = bytes / 1024;
+  let idx = 0;
+  while (value >= 1023.5 && idx < units.length - 1) {
+    value /= 1024;
+    idx += 1;
+  }
+  return `${value >= 100 ? value.toFixed(0) : value.toFixed(1)} ${units[idx]}`;
+}
+
+function formatEta(seconds: number): string {
   const rounded = Math.max(1, Math.ceil(seconds));
   if (rounded < 60) {
     return `${rounded}s`;
@@ -60,6 +77,12 @@ export function formatJobStats(job: JobInfo, t: Translator): string[] {
   }
   if (typeof res.exported_files === "number") {
     stats.push(t("tasks.stats.exportedFiles", { count: res.exported_files }));
+  }
+  if (typeof res.skipped_duplicates === "number" && res.skipped_duplicates > 0) {
+    stats.push(t("tasks.stats.skippedDuplicates", { count: res.skipped_duplicates }));
+  }
+  if (typeof res.failed_assets === "number" && res.failed_assets > 0) {
+    stats.push(t("tasks.stats.failedAssets", { count: res.failed_assets }));
   }
   return stats;
 }

@@ -167,7 +167,6 @@ class AssetService:
         items, total = await handle.db.list_logical_assets(
             snapshot_id=snapshot_id,
             asset_type=data.asset_type,
-            previewable=data.previewable,
             query=data.query,
             offset=data.offset,
             limit=data.limit,

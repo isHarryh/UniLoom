@@ -15,3 +15,18 @@ body,
   color: var(--el-text-color-primary);
   font-family: var(--el-font-family);
 }
+
+.checkerboard-bg {
+  background-color: var(--el-fill-color-lighter);
+  background-image:
+    linear-gradient(45deg, var(--el-border-color-lighter) 25%, transparent 25%),
+    linear-gradient(-45deg, var(--el-border-color-lighter) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, var(--el-border-color-lighter) 75%),
+    linear-gradient(-45deg, transparent 75%, var(--el-border-color-lighter) 75%);
+  background-size: 16px 16px;
+  background-position:
+    0 0,
+    0 8px,
+    8px -8px,
+    -8px 0;
+}

@@ -1,7 +1,14 @@
 import { createRouter, createWebHistory } from "vue-router";
 import WorkbenchLayout from "@/layouts/WorkbenchLayout.vue";
+import WorkspaceAssetsView from "@/views/WorkspaceAssetsView.vue";
 import WorkspaceOverviewView from "@/views/WorkspaceOverviewView.vue";
 import WorkspacesView from "@/views/WorkspacesView.vue";
+
+declare module "vue-router" {
+  interface RouteMeta {
+    denseWorkbench?: boolean;
+  }
+}
 
 export const router = createRouter({
   history: createWebHistory(),
@@ -20,6 +27,13 @@ export const router = createRouter({
           name: "workspace-overview",
           component: WorkspaceOverviewView,
           props: true,
+        },
+        {
+          path: "workspaces/:workspaceId/assets",
+          name: "workspace-assets",
+          component: WorkspaceAssetsView,
+          props: true,
+          meta: { denseWorkbench: true },
         },
       ],
     },
