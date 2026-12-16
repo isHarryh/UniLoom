@@ -1,13 +1,15 @@
 <script setup lang="ts">
-import { ArrowLeft, Plus, Refresh, Search } from "@element-plus/icons-vue";
+import { ArrowLeft, Plus, Refresh, Search, Setting } from "@element-plus/icons-vue";
 import { ElMessage } from "element-plus";
 import { storeToRefs } from "pinia";
 import { computed, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { useRouter } from "vue-router";
-import { extractErrorMessage } from "@/api/client";
+import { extractErrorMessage, type SnapshotRecord } from "@/api/client";
 import AddMountDialog from "@/components/AddMountDialog.vue";
+import PluginBindDialog from "@/components/PluginBindDialog.vue";
 import ScanWorkspaceDialog from "@/components/ScanWorkspaceDialog.vue";
+import { usePluginsStore } from "@/stores/plugins";
 import { useRealtimeStore } from "@/stores/realtime";
 import { useWorkspacesStore } from "@/stores/workspaces";
 import { formatDateTime } from "@/utils/format";
@@ -19,12 +21,14 @@ const props = defineProps<{
 const { t, locale } = useI18n();
 const router = useRouter();
 const workspacesStore = useWorkspacesStore();
+const pluginsStore = usePluginsStore();
 const realtimeStore = useRealtimeStore();
 
 const { currentWorkspace, currentSnapshots, loadingDetail, detailState } = storeToRefs(workspacesStore);
 const loadErrorMessage = ref<string>("");
 const addMountVisible = ref(false);
 const scanDialogVisible = ref(false);
+const pluginDialogVisible = ref(false);
 const removingMountId = ref<string | null>(null);
 const activatingSnapshotId = ref<string | null>(null);
 const indexingSnapshotId = ref<string | null>(null);
@@ -33,6 +37,9 @@ const workspace = computed(() => (currentWorkspace.value?.id === props.workspace
 const activeWorkspaceJob = computed(() => realtimeStore.activeJobForWorkspace(props.workspaceId));
 const workspaceBusy = computed(() => activeWorkspaceJob.value !== null);
 const hasMounts = computed(() => (workspace.value?.mounts?.length ?? 0) > 0);
+const currentPluginInfo = computed(() => pluginsStore.getPluginById(workspace.value?.plugin_id));
+const isCurrentPluginMissing = computed(() => pluginsStore.isPluginMissing(workspace.value?.plugin_id));
+const hasIndexedSnapshots = computed(() => currentSnapshots.value.some((item) => Boolean(item.indexed_at)));
 const scanDisabledReason = computed(() => {
   if (workspaceBusy.value) {
     return t("overview.scanDisabledBusy");
@@ -43,8 +50,18 @@ const scanDisabledReason = computed(() => {
   return "";
 });
 
-async function loadDetail(id: string): Promise<void> {
+function isSnapshotPipelineChanged(snapshot: SnapshotRecord): boolean {
+  if (!snapshot.indexed_at || !workspace.value) {
+    return false;
+  }
+  return (snapshot.indexed_plugin_id ?? null) !== (workspace.value.plugin_id ?? null);
+}
+
+async function loadDetail(id: string, forcePlugins = false): Promise<void> {
   loadErrorMessage.value = "";
+  void pluginsStore.fetchPlugins(forcePlugins).catch(() => {
+    // Keep workspace overview usable even if plugin discovery fails.
+  });
   try {
     await workspacesStore.fetchWorkspaceDetail(id);
   } catch (error) {
@@ -131,7 +148,7 @@ watch(
         </h1>
       </div>
 
-      <el-button v-if="workspace" :icon="Refresh" :loading="loadingDetail" @click="loadDetail(workspaceId)">
+      <el-button v-if="workspace" :icon="Refresh" :loading="loadingDetail" @click="loadDetail(workspaceId, true)">
         {{ t("common.refresh") }}
       </el-button>
     </div>
@@ -176,6 +193,30 @@ watch(
         show-icon
       />
 
+      <el-alert
+        v-if="isCurrentPluginMissing && workspace.plugin_id"
+        type="warning"
+        :title="t('overview.pluginMissingBannerTitle', { pluginId: workspace.plugin_id })"
+        :closable="false"
+        show-icon
+      >
+        <template #default>
+          <div class="mt-1 flex flex-wrap items-center justify-between gap-2">
+            <span>{{ t("overview.pluginMissingBannerDescription") }}</span>
+            <el-button
+              size="small"
+              type="warning"
+              plain
+              :icon="Setting"
+              :disabled="workspaceBusy"
+              @click="pluginDialogVisible = true"
+            >
+              {{ t("overview.managePluginButton") }}
+            </el-button>
+          </div>
+        </template>
+      </el-alert>
+
       <el-card shadow="never">
         <template #header>
           <span class="font-medium">{{ t("overview.basicInfoTitle") }}</span>
@@ -192,9 +233,41 @@ watch(
             <code>{{ workspace.workspace_dir }}</code>
           </el-descriptions-item>
           <el-descriptions-item :label="t('overview.fields.plugin')">
-            <el-tag :type="workspace.plugin_id ? 'primary' : 'info'" size="small" effect="plain">
-              {{ workspace.plugin_id ?? t("workspaces.builtInPipeline") }}
-            </el-tag>
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex flex-wrap items-center gap-1.5">
+                <template v-if="workspace.plugin_id">
+                  <el-tag :type="isCurrentPluginMissing ? 'warning' : 'primary'" size="small" effect="plain">
+                    {{ currentPluginInfo ? currentPluginInfo.display_name : workspace.plugin_id }}
+                  </el-tag>
+                  <code v-if="currentPluginInfo" class="text-xs text-[var(--el-text-color-secondary)]">
+                    {{ workspace.plugin_id }}
+                  </code>
+                  <el-tag v-if="currentPluginInfo" type="info" size="small" effect="plain">
+                    v{{ currentPluginInfo.version }}
+                  </el-tag>
+                  <el-tag v-else-if="isCurrentPluginMissing" type="warning" size="small" effect="light">
+                    {{ t("overview.pluginMissingTag") }}
+                  </el-tag>
+                </template>
+                <el-tag v-else type="info" size="small" effect="plain">
+                  {{ t("workspaces.builtInPipeline") }}
+                </el-tag>
+              </div>
+
+              <el-tooltip :disabled="!workspaceBusy" :content="t('overview.pluginManageDisabledBusy')" placement="top">
+                <span>
+                  <el-button
+                    size="small"
+                    plain
+                    :icon="Setting"
+                    :disabled="workspaceBusy"
+                    @click="pluginDialogVisible = true"
+                  >
+                    {{ t("overview.managePluginButton") }}
+                  </el-button>
+                </span>
+              </el-tooltip>
+            </div>
           </el-descriptions-item>
           <el-descriptions-item :label="t('overview.fields.activeSnapshot')">
             <span>{{ workspace.active_snapshot_id ?? t("workspaces.noActiveSnapshot") }}</span>
@@ -308,14 +381,44 @@ watch(
               </el-tag>
             </template>
           </el-table-column>
-          <el-table-column :label="t('overview.snapshotColumns.indexStatus')" min-width="170">
+          <el-table-column :label="t('overview.snapshotColumns.indexStatus')" min-width="210">
             <template #default="{ row }">
               <div v-if="row.indexed_at" class="flex flex-col gap-0.5">
-                <div>
+                <div class="flex flex-wrap items-center gap-1.5">
                   <el-tag type="success" size="small" effect="light">
                     {{ t("overview.snapshotIndexed") }}
                   </el-tag>
+                  <el-tooltip
+                    v-if="isSnapshotPipelineChanged(row)"
+                    :content="
+                      t('overview.snapshotPipelineChangedTooltip', {
+                        indexedPipeline: pluginsStore.resolvePipelineLabel(
+                          row.indexed_plugin_id,
+                          t('workspaces.builtInPipeline'),
+                        ),
+                        currentPipeline: pluginsStore.resolvePipelineLabel(
+                          workspace.plugin_id,
+                          t('workspaces.builtInPipeline'),
+                        ),
+                      })
+                    "
+                    placement="top"
+                  >
+                    <el-tag type="warning" size="small" effect="light">
+                      {{ t("overview.snapshotPipelineChanged") }}
+                    </el-tag>
+                  </el-tooltip>
                 </div>
+                <span class="text-xs text-[var(--el-text-color-regular)]">
+                  {{
+                    t("overview.snapshotIndexedPipeline", {
+                      pipeline: pluginsStore.resolvePipelineLabel(
+                        row.indexed_plugin_id,
+                        t("workspaces.builtInPipeline"),
+                      ),
+                    })
+                  }}
+                </span>
                 <span class="text-xs text-[var(--el-text-color-secondary)]">
                   {{ formatDateTime(row.indexed_at, locale) }}
                 </span>
@@ -368,6 +471,12 @@ watch(
 
       <AddMountDialog v-model="addMountVisible" :workspace-id="workspaceId" />
       <ScanWorkspaceDialog v-model="scanDialogVisible" :workspace-id="workspaceId" />
+      <PluginBindDialog
+        v-model="pluginDialogVisible"
+        :workspace="workspace"
+        :workspace-busy="workspaceBusy"
+        :has-indexed-snapshots="hasIndexedSnapshots"
+      />
     </template>
   </div>
 </template>

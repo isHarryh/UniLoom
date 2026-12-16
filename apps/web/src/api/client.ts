@@ -31,6 +31,9 @@ export type ObjectDependencyEdge = components["schemas"]["ObjectDependencyEdge"]
 export type ObjectDependenciesResult = components["schemas"]["ObjectDependenciesResult"];
 export type JobInfo = components["schemas"]["JobInfo"];
 export type JobStatus = components["schemas"]["JobStatus"];
+export type PluginInfo = components["schemas"]["PluginInfo"];
+export type ProbeResult = components["schemas"]["ProbeResult"];
+export type SetWorkspacePluginInput = components["schemas"]["SetWorkspacePluginInput"];
 
 type JobEventKind = "started" | "progress" | "warning" | "completed" | "failed" | "cancelled";
 

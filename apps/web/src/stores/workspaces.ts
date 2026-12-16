@@ -9,6 +9,7 @@ import {
   type OpenWorkspaceInput,
   type ScanWorkspaceInput,
   type ScanWorkspaceResult,
+  type SetWorkspacePluginInput,
   type SnapshotRecord,
   unwrapApiResponse,
   type WorkspaceSummary,
@@ -188,6 +189,19 @@ export const useWorkspacesStore = defineStore("workspaces", () => {
     return activated;
   }
 
+  async function setWorkspacePlugin(workspaceId: string, input: SetWorkspacePluginInput): Promise<WorkspaceSummary> {
+    const result = await apiClient.PUT("/api/v1/workspaces/{workspace_id}/plugins/bind", {
+      params: { path: { workspace_id: workspaceId } },
+      body: input,
+    });
+    const updated = unwrapApiResponse(result);
+    upsertWorkspace(updated);
+    if (currentWorkspace.value?.id === workspaceId) {
+      currentWorkspace.value = updated;
+    }
+    return updated;
+  }
+
   return {
     workspaces,
     loadingList,
@@ -205,5 +219,6 @@ export const useWorkspacesStore = defineStore("workspaces", () => {
     scanWorkspace,
     indexSnapshot,
     activateSnapshot,
+    setWorkspacePlugin,
   };
 });

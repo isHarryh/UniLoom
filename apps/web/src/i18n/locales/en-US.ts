@@ -108,7 +108,7 @@ export default {
       "This workspace may have been closed or the ID is invalid. Return to the workspace list to reopen it.",
     loadErrorTitle: "Failed to Load Workspace",
     busyBanner:
-      'Background task "{title}" is running. Mount changes, scanning, and indexing for this workspace are temporarily disabled.',
+      'Background task "{title}" is running. Mount changes, plugin switching, scanning, and indexing for this workspace are temporarily disabled.',
     basicInfoTitle: "Basic Information",
     fields: {
       id: "Workspace ID",
@@ -159,6 +159,40 @@ export default {
     reindexSnapshotButton: "Re-index",
     snapshotIndexed: "Indexed",
     snapshotNotIndexed: "Not Indexed",
+    snapshotIndexedPipeline: "Pipeline: {pipeline}",
+    snapshotPipelineChanged: "Pipeline Changed",
+    snapshotPipelineChangedTooltip:
+      'This snapshot was indexed with "{indexedPipeline}", which differs from the workspace\'s current pipeline "{currentPipeline}". Re-indexing is recommended.',
+    managePluginButton: "Manage Plugin",
+    pluginManageDisabledBusy: "Cannot switch plugins while a background task is running for this workspace",
+    pluginMissingTag: "Not Installed",
+    pluginMissingBannerTitle: 'Bound plugin "{pluginId}" is not installed in this environment',
+    pluginMissingBannerDescription:
+      "Install the plugin and restart the server, or switch back to the built-in standard Unity pipeline to continue indexing.",
+    pluginDialog: {
+      title: "Pipeline & Plugin Management",
+      description: "Choose the parsing pipeline for this workspace, or probe mounted directories for matching plugins.",
+      probeButton: "Probe Match",
+      reprobeButton: "Re-probe",
+      probeDisabledNoPlugins: "No external plugins are currently installed",
+      probeDisabledNoMounts: "Add at least one mount before probing",
+      probeSummaryMatched: "Probe completed: {matched} of {total} installed plugin(s) matched.",
+      probeSummaryNone: "Probe completed: checked {total} installed plugin(s) with no matches.",
+      currentBadge: "Current",
+      missingPluginHint:
+        "This plugin is not loaded in the current environment. Select the built-in pipeline or an installed plugin below.",
+      builtInBadge: "Default",
+      builtInDescription:
+        "Handles standard unencrypted Unity AssetBundles and raw files without requiring external plugins.",
+      installedSectionTitle: "Installed External Plugins ({count})",
+      probeMatchedBadge: "Recommended · {score}",
+      probeUnmatchedBadge: "Not Matched",
+      emptyInstalledTitle: "No external game plugins discovered",
+      confirm: "Apply Binding",
+      boundToast: 'Switched pipeline to "{pipeline}"',
+      boundReindexHintToast:
+        'Switched pipeline to "{pipeline}". Existing snapshots keep previous index results; re-index them as needed.',
+    },
     snapshotColumns: {
       id: "Snapshot ID",
       label: "Label",
