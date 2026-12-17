@@ -11,6 +11,7 @@ from typing import Any
 
 import UnityPy
 from loguru import logger
+from UnityPy.helpers import TypeTreeHelper
 from UnityPy.helpers.TypeTreeNode import TypeTreeNode
 
 from uniloom_core.models.assets import ContainerStatus, ContainerType
@@ -36,6 +37,77 @@ _PREFIX_META_SPECS: dict[str, tuple[tuple[str, str], ...]] = {
         ("m_CompressionFormat", "compression_format"),
     ),
 }
+_SCALAR_TYPETREE_TYPES: frozenset[str] = frozenset(TypeTreeHelper.FUNCTION_READ_MAP.keys())
+
+
+class _MemoryOnlyEnvironment(UnityPy.Environment):
+    """UnityPy Environment restricted strictly to already-loaded in-memory CABs."""
+
+    def find_file(self, name: str, is_dependency: bool = True) -> Any:
+        cab = self.get_cab(name)
+        if cab is not None:
+            return cab
+        raise FileNotFoundError(f"External Unity CAB '{name}' is not present in memory")
+
+
+def load_unity_bytes(data: bytes) -> UnityPy.Environment:
+    """Loads a Unity container from bytes without allowing implicit host filesystem scans."""
+    return _MemoryOnlyEnvironment(data, path="")
+
+
+_PLAN_PPTR = object()
+_PLAN_DYNAMIC = object()
+
+
+class _SeqPlan:
+    __slots__ = ("elem",)
+
+    def __init__(self, elem: Any) -> None:
+        self.elem = elem
+
+
+class _PairPlan:
+    __slots__ = ("first", "second")
+
+    def __init__(self, first: Any, second: Any) -> None:
+        self.first = first
+        self.second = second
+
+
+def _compile_pptr_plan(node: TypeTreeNode) -> Any:
+    m_type = node.m_Type
+    if m_type in _SCALAR_TYPETREE_TYPES:
+        return None
+    if m_type in {"ReferencedObject", "ReferencedObjectData"}:
+        return _PLAN_DYNAMIC
+
+    children = node.m_Children
+    if m_type == "pair":
+        if len(children) != 2:
+            return None
+        first_plan = _compile_pptr_plan(children[0])
+        second_plan = _compile_pptr_plan(children[1])
+        if first_plan is None and second_plan is None:
+            return None
+        return _PairPlan(first_plan, second_plan)
+
+    if children and children[0].m_Type == "Array":
+        arr_children = children[0].m_Children
+        if len(arr_children) < 2:
+            return None
+        elem_plan = _compile_pptr_plan(arr_children[1])
+        return _SeqPlan(elem_plan) if elem_plan is not None else None
+
+    if len(children) <= 3 and {"m_FileID", "m_PathID"} <= {child.m_Name for child in children}:
+        return _PLAN_PPTR
+
+    entries: list[tuple[str, str | None, Any]] = []
+    for child in children:
+        child_plan = _compile_pptr_plan(child)
+        if child_plan is not None:
+            child_rel = child.m_Name if child.m_Name.startswith("m_") else None
+            entries.append((child.m_Name, child_rel, child_plan))
+    return tuple(entries) if entries else None
 
 
 def is_unity_container(data: bytes) -> bool:
@@ -168,54 +240,77 @@ def _extract_sprite_texture_refs(
 
 
 def _extract_pptr_edges(
-    node: Any,
+    tree: Any,
     *,
     source_cab: str,
     source_path_id: int,
     externals: list[str],
-    out: set[tuple[str, int, str]],
-    relation: str = "pptr",
-) -> None:
-    if isinstance(node, dict):
-        if "m_FileID" in node and "m_PathID" in node and len(node) <= 3:
-            resolved = _resolve_pptr(node, source_cab=source_cab, externals=externals)
-            if resolved is not None:
-                target_cab, raw_path_id = resolved
-                if not (target_cab == source_cab and raw_path_id == source_path_id):
-                    out.add((target_cab, raw_path_id, relation))
-            return
+    plan: Any = _PLAN_DYNAMIC,
+) -> set[tuple[str, int, str]]:
+    out: set[tuple[str, int, str]] = set()
 
-        for key, value in node.items():
-            child_relation = key if isinstance(key, str) and key.startswith("m_") else relation
-            _extract_pptr_edges(
-                value,
-                source_cab=source_cab,
-                source_path_id=source_path_id,
-                externals=externals,
-                out=out,
-                relation=child_relation,
-            )
-    elif isinstance(node, (list, tuple)):
-        for item in node:
-            _extract_pptr_edges(
-                item,
-                source_cab=source_cab,
-                source_path_id=source_path_id,
-                externals=externals,
-                out=out,
-                relation=relation,
-            )
+    def _record(node: Any, relation: str) -> None:
+        resolved = _resolve_pptr(node, source_cab=source_cab, externals=externals)
+        if resolved is not None:
+            target_cab, raw_path_id = resolved
+            if not (target_cab == source_cab and raw_path_id == source_path_id):
+                out.add((target_cab, raw_path_id, relation))
+
+    def _walk_dynamic(node: Any, relation: str) -> None:
+        if isinstance(node, dict):
+            if "m_FileID" in node and "m_PathID" in node and len(node) <= 3:
+                _record(node, relation)
+                return
+            for key, value in node.items():
+                _walk_dynamic(value, key if isinstance(key, str) and key.startswith("m_") else relation)
+        elif isinstance(node, (list, tuple)):
+            for item in node:
+                _walk_dynamic(item, relation)
+
+    def _walk_plan(value: Any, cur_plan: Any, relation: str) -> None:
+        if cur_plan is _PLAN_PPTR:
+            _record(value, relation)
+        elif isinstance(cur_plan, tuple):
+            if isinstance(value, dict):
+                for key, child_rel, child_plan in cur_plan:
+                    child_val = value.get(key)
+                    if child_val is not None:
+                        _walk_plan(child_val, child_plan, child_rel if child_rel is not None else relation)
+        elif isinstance(cur_plan, _SeqPlan):
+            if isinstance(value, (list, tuple)):
+                elem_plan = cur_plan.elem
+                for item in value:
+                    _walk_plan(item, elem_plan, relation)
+        elif isinstance(cur_plan, _PairPlan):
+            if isinstance(value, (list, tuple)) and len(value) == 2:
+                if cur_plan.first is not None:
+                    _walk_plan(value[0], cur_plan.first, relation)
+                if cur_plan.second is not None:
+                    _walk_plan(value[1], cur_plan.second, relation)
+        elif cur_plan is _PLAN_DYNAMIC:
+            _walk_dynamic(value, relation)
+
+    _walk_plan(tree, plan, "pptr")
+    return out
 
 
 def _build_container_path_map(env: UnityPy.Environment) -> dict[tuple[str, int], str]:
     mapping: dict[tuple[str, int], str] = {}
-    for container_path, pptr in env.container.items():
-        if pptr.m_FileID != 0:
+    for assets_file in env.assets:
+        container_entries = assets_file.container.container
+        if not container_entries:
             continue
-        assets_file = pptr.assetsfile
-        cab_name = normalize_cab_name(assets_file.name if assets_file is not None else None)
-        if cab_name:
-            mapping[(cab_name, int(pptr.m_PathID))] = str(container_path)
+        cab_name = normalize_cab_name(assets_file.name)
+        for container_path, asset_info in container_entries:
+            pptr = asset_info.asset
+            if pptr.m_FileID != 0:
+                continue
+            target_af = pptr.assetsfile
+            target_cab = (
+                cab_name if target_af is None or target_af is assets_file else normalize_cab_name(target_af.name)
+            )
+            if target_cab:
+                mapping[(target_cab, int(pptr.m_PathID))] = str(container_path)
     return mapping
 
 
@@ -304,7 +399,7 @@ def parse_unity_or_raw_container(vpath: str, data: bytes) -> ParsedContainerResu
         return _parse_raw_file(vpath, data)
 
     try:
-        env = UnityPy.load(data)
+        env = load_unity_bytes(data)
         readers = list(env.objects)
     except Exception as exc:
         return ParsedContainerResult(
@@ -324,6 +419,7 @@ def parse_unity_or_raw_container(vpath: str, data: bytes) -> ParsedContainerResu
     unity_versions: set[str] = set()
     cab_names: set[str] = set()
     externals_cache: dict[int, list[str]] = {}
+    pptr_plan_cache: dict[int, tuple[TypeTreeNode, Any]] = {}
     parsed_objects: list[ParsedObjectData] = []
     parsed_deps: list[ParsedDependencyData] = []
     seen_object_keys: set[tuple[str, int]] = set()
@@ -357,6 +453,7 @@ def parse_unity_or_raw_container(vpath: str, data: bytes) -> ParsedContainerResu
         tree: dict[str, Any] | None = None
         tree_name: Any = None
         metadata: dict[str, Any] = {}
+        pptr_plan: Any = None
 
         if class_name == "TextAsset" and node is not None:
             text_head = _read_text_asset_head(reader, node, cpath)
@@ -381,10 +478,18 @@ def parse_unity_or_raw_container(vpath: str, data: bytes) -> ParsedContainerResu
             if prefix_tree is not None:
                 tree_name = prefix_tree.get("m_Name")
                 metadata = {dst: prefix_tree[src] for src, dst in specs if src in prefix_tree}
-        elif node is not None and any("PPtr" in child.m_Type for child in node.traverse()):
-            tree = _safe_read_typetree(reader, vpath, class_name, path_id)
-            if tree is not None:
-                tree_name = tree.get("m_Name")
+        elif node is not None:
+            node_key = id(node)
+            cached_plan = pptr_plan_cache.get(node_key)
+            if cached_plan is None:
+                pptr_plan = _compile_pptr_plan(node)
+                pptr_plan_cache[node_key] = (node, pptr_plan)
+            else:
+                pptr_plan = cached_plan[1]
+            if pptr_plan is not None:
+                tree = _safe_read_typetree(reader, vpath, class_name, path_id)
+                if tree is not None:
+                    tree_name = tree.get("m_Name")
 
         if isinstance(tree_name, str) and tree_name:
             obj_name = tree_name
@@ -416,24 +521,24 @@ def parse_unity_or_raw_container(vpath: str, data: bytes) -> ParsedContainerResu
                 if sprite_refs:
                     metadata.update(sprite_refs)
 
-            edges: set[tuple[str, int, str]] = set()
-            _extract_pptr_edges(
-                tree,
-                source_cab=cab_name,
-                source_path_id=path_id,
-                externals=externals,
-                out=edges,
-            )
-            for target_cab, target_pid, relation in sorted(edges):
-                parsed_deps.append(
-                    ParsedDependencyData(
-                        source_cab_name=cab_name,
-                        source_path_id=path_id,
-                        target_cab_name=target_cab,
-                        target_path_id=target_pid,
-                        relation=relation,
-                    )
+            if pptr_plan is not None:
+                edges = _extract_pptr_edges(
+                    tree,
+                    source_cab=cab_name,
+                    source_path_id=path_id,
+                    externals=externals,
+                    plan=pptr_plan,
                 )
+                for target_cab, target_pid, relation in sorted(edges):
+                    parsed_deps.append(
+                        ParsedDependencyData(
+                            source_cab_name=cab_name,
+                            source_path_id=path_id,
+                            target_cab_name=target_cab,
+                            target_path_id=target_pid,
+                            relation=relation,
+                        )
+                    )
 
         parsed_objects.append(
             ParsedObjectData(

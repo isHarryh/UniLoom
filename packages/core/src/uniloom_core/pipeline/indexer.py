@@ -14,10 +14,10 @@ from loguru import logger
 from uniloom_core.models.assets import AssetObjectRecord, ContainerRecord, ContainerStatus, ContainerType
 from uniloom_core.pipeline.jobs import JobContext
 from uniloom_core.plugins.protocols import (
-    AssembledLogicalAsset,
     AssetPipelineHandler,
     ParsedContainerResult,
 )
+from uniloom_core.storage.asset_repo import StagedLogicalAsset
 from uniloom_core.storage.database import SnapshotFileForIndex, WorkspaceDatabase
 from uniloom_core.storage.workspace_store import WorkspaceStore
 
@@ -84,7 +84,7 @@ async def index_snapshot(
     job_ctx.update_progress(0, progress_total, message=f"Indexing {total_files} file(s)...")
 
     pending_bindings: list[tuple[int, int]] = []
-    pending_logical_assets: list[AssembledLogicalAsset] = []
+    pending_logical_assets: list[StagedLogicalAsset] = []
     pending_files = 0
     seen_container_ids: set[int] = set()
     indexed_containers = 0
@@ -167,7 +167,20 @@ async def index_snapshot(
                     )
                     job_ctx.warn(f"Logical asset assembly failed for '{item.vpath}': {exc}")
                 else:
-                    pending_logical_assets.extend(assembled)
+                    obj_keys_by_id = {obj.id: (obj.cab_name, obj.path_id) for obj in objects}
+                    for asset in assembled:
+                        primary = next((m for m in asset.members if m.role == "primary"), None)
+                        primary_id = primary.object_id if primary is not None else None
+                        cab_pid = obj_keys_by_id.get(primary_id) if primary_id is not None else None
+                        pending_logical_assets.append(
+                            StagedLogicalAsset(
+                                virtual_file_id=item.virtual_file_id,
+                                asset=asset,
+                                primary_object_id=primary_id,
+                                primary_cab_name=cab_pid[0] if cab_pid is not None else None,
+                                primary_path_id=cab_pid[1] if cab_pid is not None else None,
+                            )
+                        )
                     logical_asset_count += len(assembled)
 
             pending_files += len(chunk)
@@ -179,7 +192,7 @@ async def index_snapshot(
                     )
                     await db.stage_snapshot_index_batch(
                         bindings=pending_bindings,
-                        logical_assets=pending_logical_assets,
+                        staged_assets=pending_logical_assets,
                     )
                     pending_bindings.clear()
                     pending_logical_assets.clear()
@@ -188,7 +201,7 @@ async def index_snapshot(
         if pending_bindings or pending_logical_assets:
             await db.stage_snapshot_index_batch(
                 bindings=pending_bindings,
-                logical_assets=pending_logical_assets,
+                staged_assets=pending_logical_assets,
             )
             pending_bindings.clear()
             pending_logical_assets.clear()

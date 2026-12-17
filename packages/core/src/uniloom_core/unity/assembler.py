@@ -67,9 +67,6 @@ def assemble_single_object_assets(
         asset_type, previewable, preview_mime = _classify_object(obj)
         display_path = obj.container_path or f"{vpath}/{obj.name}"
         asset_key = f"obj:{vpath}:{obj.cab_name}:{obj.path_id}"
-        metadata = dict(obj.metadata)
-        metadata["class_name"] = obj.class_name
-        metadata["container_type"] = container.container_type.value
 
         assembled.append(
             AssembledLogicalAsset(
@@ -80,7 +77,7 @@ def assemble_single_object_assets(
                 source_vpath=vpath,
                 preview_mime=preview_mime,
                 previewable=previewable,
-                metadata=metadata,
+                metadata={},
                 members=[AssembledMember(object_id=obj.id, role="primary")],
             )
         )

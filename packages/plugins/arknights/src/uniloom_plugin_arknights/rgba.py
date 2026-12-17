@@ -8,7 +8,6 @@ import re
 from collections import defaultdict
 from typing import Any
 
-import UnityPy
 from PIL import Image
 from uniloom_core.errors import ErrorCode, UniLoomError
 from uniloom_core.models.assets import AssetObjectRecord, ContainerRecord, LogicalAssetDetail
@@ -26,6 +25,7 @@ from uniloom_core.unity.media import (
     index_unity_readers,
     render_unity_preview,
 )
+from uniloom_core.unity.parser import load_unity_bytes
 from UnityPy.enums import ClassIDType, TextureFormat
 from UnityPy.export import SpriteHelper, Texture2DConverter
 
@@ -310,7 +310,7 @@ def render_arknights_preview(vpath: str, data: bytes, asset: LogicalAssetDetail)
             details={"asset_id": asset.id},
         )
 
-    env = UnityPy.load(data)
+    env = load_unity_bytes(data)
     readers = index_unity_readers(env)
     png_bytes = _render_merged_image(readers, vpath, primary, alpha_obj, asset)
     return PreviewPayload(data=png_bytes, media_type="image/png", filename=f"{asset.name}.png")

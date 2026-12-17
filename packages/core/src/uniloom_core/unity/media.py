@@ -18,7 +18,7 @@ from PIL import Image
 from uniloom_core.errors import ErrorCode, UniLoomError
 from uniloom_core.models.assets import AssetObjectRecord, LogicalAssetDetail
 from uniloom_core.plugins.protocols import AssetExportOutcome, ExportItem, PreviewPayload
-from uniloom_core.unity.parser import decode_text_bytes, infer_text_mime, normalize_cab_name
+from uniloom_core.unity.parser import decode_text_bytes, infer_text_mime, load_unity_bytes, normalize_cab_name
 
 _AUDIO_DECODE_LOCK = threading.Lock()
 _AUDIO_MIME_BY_EXT: dict[str, str] = {
@@ -147,7 +147,7 @@ def render_unity_preview(vpath: str, data: bytes, asset: LogicalAssetDetail) -> 
             details={"asset_id": asset.id, "class_name": primary.class_name},
         )
 
-    env = UnityPy.load(data)
+    env = load_unity_bytes(data)
     readers = index_unity_readers(env)
     reader = readers.get((primary.cab_name, primary.path_id))
     if reader is None:
@@ -200,7 +200,7 @@ def extract_unity_export_batch(
     if not unity_assets:
         return outcomes
 
-    env = UnityPy.load(data)
+    env = load_unity_bytes(data)
     readers = index_unity_readers(env)
 
     for asset, primary in unity_assets:

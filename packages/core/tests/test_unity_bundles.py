@@ -3,10 +3,12 @@
 """Integration tests for built-in Unity AssetBundle handling using Unity 2022.3 and 6000.3 bundles."""
 
 import json
+import os
 import shutil
 from io import BytesIO
 from pathlib import Path
 
+import fsspec
 import pytest
 from PIL import Image
 from uniloom_core.context import AppContext
@@ -25,7 +27,14 @@ from uniloom_core.models import (
     ScanWorkspaceInput,
 )
 from uniloom_core.unity.media import _ensure_filename_extension
-from uniloom_core.unity.parser import infer_text_mime, parse_unity_or_raw_container
+from uniloom_core.unity.parser import (
+    _compile_pptr_plan,
+    _extract_pptr_edges,
+    infer_text_mime,
+    load_unity_bytes,
+    normalize_cab_name,
+    parse_unity_or_raw_container,
+)
 
 
 @pytest.fixture(params=["unity_2022", "unity_6000"])
@@ -51,6 +60,53 @@ def test_parser_truncated_header_and_binary_mime() -> None:
 
     assert _ensure_filename_extension("config.v1", ".json") == "config.v1.json"
     assert _ensure_filename_extension("config.json", ".json") == "config.json"
+
+
+def test_parse_external_pptr_never_scans_host_filesystem(bundles_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    model_bytes = (bundles_root / "base" / "model_3d.ab").read_bytes()
+
+    def _forbid_fs(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("In-memory Unity parsing must not scan the host filesystem")
+
+    monkeypatch.setattr(os, "scandir", _forbid_fs)
+    monkeypatch.setattr(fsspec.AbstractFileSystem, "walk", _forbid_fs)
+
+    parsed = parse_unity_or_raw_container("model_3d.ab", model_bytes)
+    assert parsed.status == ContainerStatus.OK
+    assert any(obj.container_path for obj in parsed.objects)
+    assert any(dep.target_cab_name != dep.source_cab_name for dep in parsed.dependencies)
+
+    env = load_unity_bytes(model_bytes)
+    assert list(env.container.items())
+
+
+def test_compiled_pptr_plan_matches_full_walk(bundles_root: Path) -> None:
+    for bundle_file in sorted((bundles_root / "base").glob("*.ab")):
+        env = load_unity_bytes(bundle_file.read_bytes())
+        for reader in env.objects:
+            if reader.byte_size == 0 or reader.assets_file is None:
+                continue
+            tree = reader.read_typetree()
+            if not isinstance(tree, dict):
+                continue
+            cab = normalize_cab_name(reader.assets_file.name)
+            externals = [normalize_cab_name(ext.path) for ext in reader.assets_file.externals]
+            plan = _compile_pptr_plan(reader._get_typetree_node())
+            expected = _extract_pptr_edges(
+                tree, source_cab=cab, source_path_id=int(reader.path_id), externals=externals
+            )
+            actual = (
+                _extract_pptr_edges(
+                    tree,
+                    source_cab=cab,
+                    source_path_id=int(reader.path_id),
+                    externals=externals,
+                    plan=plan,
+                )
+                if plan is not None
+                else set()
+            )
+            assert actual == expected
 
 
 async def test_variants_compression_and_fault_isolation(tmp_path: Path, bundles_root: Path) -> None:

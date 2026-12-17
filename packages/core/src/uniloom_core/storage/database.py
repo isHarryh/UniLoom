@@ -95,6 +95,10 @@ class WorkspaceDatabase(AssetRepositoryMixin):
         self._db_path = db_path
         self._conn: aiosqlite.Connection | None = None
         self._lock = asyncio.Lock()
+        self._cab_id_cache: dict[str, int] = {}
+        self._class_id_cache: dict[str, int] = {}
+        self._relation_id_cache: dict[str, int] = {}
+        self._snapshot_key_cache: dict[str, int] = {}
 
     @property
     def db_path(self) -> Path:
@@ -123,12 +127,19 @@ class WorkspaceDatabase(AssetRepositoryMixin):
 
             logger.info("Initialized workspace database at {}", self._db_path)
 
+    def _clear_id_caches(self) -> None:
+        self._cab_id_cache.clear()
+        self._class_id_cache.clear()
+        self._relation_id_cache.clear()
+        self._snapshot_key_cache.clear()
+
     async def close(self) -> None:
         """Closes the underlying SQLite connection if open."""
         async with self._lock:
             if self._conn is not None:
                 await self._conn.close()
                 self._conn = None
+                self._clear_id_caches()
                 logger.info("Closed workspace database at {}", self._db_path)
 
     def _require_conn(self) -> aiosqlite.Connection:
@@ -145,6 +156,7 @@ class WorkspaceDatabase(AssetRepositoryMixin):
         except BaseException:
             if conn.in_transaction:
                 await conn.execute("ROLLBACK")
+            self._clear_id_caches()
             raise
         else:
             await conn.execute("COMMIT")
@@ -169,6 +181,7 @@ class WorkspaceDatabase(AssetRepositoryMixin):
             key=lambda item: int(item.name.split("_", 1)[0]),
         )
 
+        applied_any = False
         for sql_file in sql_files:
             version = int(sql_file.name.split("_", 1)[0])
             if version in applied:
@@ -182,7 +195,17 @@ class WorkspaceDatabase(AssetRepositoryMixin):
                     "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
                     (version, datetime.now(UTC).isoformat()),
                 )
+            applied_any = True
             logger.debug("Applied migration {} to {}", sql_file.name, self._db_path)
+
+        if applied_any:
+            async with conn.execute("PRAGMA freelist_count") as cur:
+                row = await cur.fetchone()
+            freelist = int(row[0]) if row is not None else 0
+            if freelist > 0:
+                logger.info("Reclaiming {} freed page(s) via VACUUM on {}", freelist, self._db_path)
+                await conn.execute("VACUUM")
+                await conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
     async def get_schema_versions(self) -> list[int]:
         """Returns applied migration versions in ascending order."""

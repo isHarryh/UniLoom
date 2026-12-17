@@ -15,6 +15,7 @@ from uniloom_core.unity.parser import (
     decode_text_bytes,
     infer_text_mime,
     is_unity_container,
+    load_unity_bytes,
     normalize_cab_name,
     parse_unity_or_raw_container,
 )
@@ -29,6 +30,7 @@ __all__ = [
     "index_unity_readers",
     "infer_text_mime",
     "is_unity_container",
+    "load_unity_bytes",
     "normalize_cab_name",
     "parse_unity_or_raw_container",
     "render_unity_preview",

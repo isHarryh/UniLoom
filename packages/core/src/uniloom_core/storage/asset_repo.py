@@ -7,7 +7,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections import defaultdict
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -38,13 +38,43 @@ from uniloom_core.storage.sql_helpers import (
 )
 
 _CONTAINER_COLUMNS = "id, content_sha256, plugin_id, container_type, status, error_message, metadata_json, indexed_at"
-_ASSET_OBJECT_COLUMNS = (
-    "id, container_id, cab_name, path_id, class_name, name, container_path, byte_size, metadata_json"
+_ASSET_OBJECT_SELECT = (
+    "ao.id, ao.container_id, cn.name AS cab_name, ao.path_id, "
+    "oc.name AS class_name, ao.name, ao.container_path, ao.byte_size, ao.metadata_json"
 )
-_LOGICAL_ASSET_COLUMNS = (
-    "id, snapshot_id, plugin_id, asset_key, asset_type, name, display_path, "
-    "source_vpath, preview_mime, previewable, metadata_json"
-)
+_ASSET_OBJECT_JOINS = "JOIN cab_names cn ON cn.id = ao.cab_id JOIN object_classes oc ON oc.id = ao.class_id"
+_LOGICAL_ASSET_SELECT = """
+    la.id,
+    s.id AS snapshot_id,
+    s.indexed_plugin_id AS plugin_id,
+    la.custom_key,
+    la.asset_type,
+    la.name,
+    la.display_path,
+    vf.path AS source_vpath,
+    la.preview_mime,
+    la.previewable,
+    la.extra_metadata_json,
+    la.primary_object_id,
+    ao.container_id AS primary_container_id,
+    cn.name AS primary_cab_name,
+    ao.path_id AS primary_path_id,
+    oc.name AS primary_class_name,
+    ao.name AS primary_name,
+    ao.container_path AS primary_container_path,
+    ao.byte_size AS primary_byte_size,
+    ao.metadata_json AS primary_metadata_json,
+    c.container_type AS primary_container_type
+"""
+_LOGICAL_ASSET_HYDRATION_JOINS = """
+    JOIN snapshot_keys sk ON sk.id = la.snapshot_key
+    JOIN snapshots s ON s.id = sk.snapshot_id
+    JOIN virtual_files vf ON vf.id = la.virtual_file_id
+    LEFT JOIN asset_objects ao ON ao.id = la.primary_object_id
+    LEFT JOIN cab_names cn ON cn.id = ao.cab_id
+    LEFT JOIN object_classes oc ON oc.id = ao.class_id
+    LEFT JOIN containers c ON c.id = ao.container_id
+"""
 
 
 def _chunked[T](items: Sequence[T], size: int = 500) -> Iterator[Sequence[T]]:
@@ -74,16 +104,86 @@ class SnapshotFileForIndex:
     sha256: str | None
 
 
+@dataclass(slots=True)
+class StagedLogicalAsset:
+    """Logical asset paired with its virtual file ID and optional primary object key for compact staging."""
+
+    virtual_file_id: int
+    asset: AssembledLogicalAsset
+    primary_object_id: int | None = None
+    primary_cab_name: str | None = None
+    primary_path_id: int | None = None
+
+
 class AssetRepositoryMixin:
     """Mixin implementing container, object, dependency, and logical asset queries."""
 
     _lock: asyncio.Lock
+    _cab_id_cache: dict[str, int]
+    _class_id_cache: dict[str, int]
+    _relation_id_cache: dict[str, int]
+    _snapshot_key_cache: dict[str, int]
 
     def _require_conn(self) -> aiosqlite.Connection:
         raise NotImplementedError
 
     def _transaction(self) -> AbstractAsyncContextManager[aiosqlite.Connection]:
         raise NotImplementedError
+
+    async def _ensure_dict_ids(
+        self,
+        conn: aiosqlite.Connection,
+        table: str,
+        cache: dict[str, int],
+        names: Iterable[str],
+    ) -> None:
+        missing = sorted({name for name in names if name not in cache})
+        if not missing:
+            return
+        await conn.executemany(
+            f"INSERT OR IGNORE INTO {table} (name) VALUES (?)",
+            ((name,) for name in missing),
+        )
+        for batch in _chunked(missing):
+            placeholders = ",".join("?" for _ in batch)
+            async with conn.execute(
+                f"SELECT id, name FROM {table} WHERE name IN ({placeholders})",
+                batch,
+            ) as cur:
+                for row in await cur.fetchall():
+                    cache[str(row["name"])] = int(row["id"])
+
+    async def _lookup_dict_id(
+        self,
+        conn: aiosqlite.Connection,
+        table: str,
+        cache: dict[str, int],
+        value: str,
+        *,
+        key_col: str = "name",
+    ) -> int | None:
+        cached = cache.get(value)
+        if cached is not None:
+            return cached
+        async with conn.execute(f"SELECT id FROM {table} WHERE {key_col} = ?", (value,)) as cur:
+            row = await cur.fetchone()
+        if row is None:
+            return None
+        val = int(row["id"])
+        cache[value] = val
+        return val
+
+    async def _ensure_snapshot_key(self, conn: aiosqlite.Connection, snapshot_id: str) -> int:
+        cached = self._snapshot_key_cache.get(snapshot_id)
+        if cached is not None:
+            return cached
+        await conn.execute("INSERT OR IGNORE INTO snapshot_keys (snapshot_id) VALUES (?)", (snapshot_id,))
+        async with conn.execute("SELECT id FROM snapshot_keys WHERE snapshot_id = ?", (snapshot_id,)) as cur:
+            row = await cur.fetchone()
+        assert row is not None
+        val = int(row["id"])
+        self._snapshot_key_cache[snapshot_id] = val
+        return val
 
     async def list_snapshot_files_for_indexing(self, snapshot_id: str) -> list[SnapshotFileForIndex]:
         """Returns all file entries and local blob metadata for a snapshot."""
@@ -168,9 +268,8 @@ class AssetRepositoryMixin:
         db_plugin_id: str,
         parsed: ParsedContainerResult,
         *,
-        indexed_at: str | None = None,
+        indexed_at: str,
     ) -> tuple[ContainerRecord, list[AssetObjectRecord]]:
-        now_iso = indexed_at or datetime.now(UTC).isoformat()
         async with conn.execute(
             f"""
             INSERT INTO containers (
@@ -187,7 +286,7 @@ class AssetRepositoryMixin:
                 parsed.status.value,
                 parsed.error_message,
                 json.dumps(parsed.metadata, ensure_ascii=False),
-                now_iso,
+                indexed_at,
             ),
         ) as cur:
             row = await cur.fetchone()
@@ -197,47 +296,72 @@ class AssetRepositoryMixin:
         if not parsed.objects:
             return container, []
 
+        await self._ensure_dict_ids(
+            conn,
+            "cab_names",
+            self._cab_id_cache,
+            (
+                *(item.cab_name for item in parsed.objects),
+                *(dep.target_cab_name for dep in parsed.dependencies),
+            ),
+        )
+        await self._ensure_dict_ids(
+            conn,
+            "object_classes",
+            self._class_id_cache,
+            (item.class_name for item in parsed.objects),
+        )
+        if parsed.dependencies:
+            await self._ensure_dict_ids(
+                conn,
+                "dependency_relations",
+                self._relation_id_cache,
+                (dep.relation for dep in parsed.dependencies),
+            )
+
+        cab_ids = self._cab_id_cache
+        class_ids = self._class_id_cache
         await conn.executemany(
             """
             INSERT INTO asset_objects (
-                container_id, cab_name, path_id, class_name, name,
+                container_id, cab_id, path_id, class_id, name,
                 container_path, byte_size, metadata_json
             )
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT (container_id, cab_name, path_id) DO NOTHING
+            ON CONFLICT (container_id, cab_id, path_id) DO NOTHING
             """,
-            [
+            (
                 (
                     container.id,
-                    item.cab_name,
+                    cab_ids[item.cab_name],
                     item.path_id,
-                    item.class_name,
+                    class_ids[item.class_name],
                     item.name,
                     item.container_path,
                     item.byte_size,
-                    json.dumps(item.metadata, ensure_ascii=False),
+                    json.dumps(item.metadata, ensure_ascii=False) if item.metadata else None,
                 )
                 for item in parsed.objects
-            ],
+            ),
         )
 
         objects = await self._fetch_container_objects(conn, container.id)
-        obj_id_map = {(obj.cab_name, obj.path_id): obj.id for obj in objects}
-        dep_rows = [
-            (source_id, dep.target_cab_name, dep.target_path_id, dep.relation)
-            for dep in parsed.dependencies
-            if (source_id := obj_id_map.get((dep.source_cab_name, dep.source_path_id))) is not None
-        ]
-        if dep_rows:
+        if parsed.dependencies:
+            obj_id_map = {(obj.cab_name, obj.path_id): obj.id for obj in objects}
+            rel_ids = self._relation_id_cache
             await conn.executemany(
                 """
                 INSERT INTO asset_dependencies (
-                    source_object_id, target_cab_name, target_path_id, relation
+                    source_object_id, target_cab_id, target_path_id, relation_id
                 )
                 VALUES (?, ?, ?, ?)
-                ON CONFLICT (source_object_id, target_cab_name, target_path_id, relation) DO NOTHING
+                ON CONFLICT (source_object_id, target_cab_id, target_path_id, relation_id) DO NOTHING
                 """,
-                dep_rows,
+                (
+                    (source_id, cab_ids[dep.target_cab_name], dep.target_path_id, rel_ids[dep.relation])
+                    for dep in parsed.dependencies
+                    if (source_id := obj_id_map.get((dep.source_cab_name, dep.source_path_id))) is not None
+                ),
             )
 
         container.object_count = len(objects)
@@ -259,14 +383,15 @@ class AssetRepositoryMixin:
                 """
                 CREATE TEMP TABLE _staging_logical_assets (
                     batch_seq INTEGER PRIMARY KEY,
-                    asset_key TEXT NOT NULL,
+                    virtual_file_id INTEGER NOT NULL,
+                    primary_object_id INTEGER,
+                    custom_key TEXT,
                     asset_type TEXT NOT NULL,
                     name TEXT NOT NULL,
-                    display_path TEXT NOT NULL,
-                    source_vpath TEXT NOT NULL,
+                    display_path TEXT,
                     preview_mime TEXT,
                     previewable INTEGER NOT NULL,
-                    metadata_json TEXT NOT NULL
+                    extra_metadata_json TEXT
                 )
                 """
             )
@@ -284,10 +409,10 @@ class AssetRepositoryMixin:
         self,
         *,
         bindings: Sequence[tuple[int, int]],
-        logical_assets: Sequence[AssembledLogicalAsset],
+        staged_assets: Sequence[StagedLogicalAsset],
     ) -> None:
-        """Appends one batch of container bindings and assembled logical assets to TEMP staging tables."""
-        if not bindings and not logical_assets:
+        """Appends one batch of container bindings and compact logical assets to TEMP staging tables."""
+        if not bindings and not staged_assets:
             return
         async with self._lock, self._transaction() as conn:
             if bindings:
@@ -298,48 +423,70 @@ class AssetRepositoryMixin:
                     """,
                     bindings,
                 )
-            if not logical_assets:
+            if not staged_assets:
                 return
 
             async with conn.execute("SELECT COALESCE(MAX(batch_seq), 0) FROM temp._staging_logical_assets") as cur:
                 row = await cur.fetchone()
             base_seq = int(row[0]) if row is not None else 0
 
-            await conn.executemany(
-                """
-                INSERT INTO temp._staging_logical_assets (
-                    batch_seq, asset_key, asset_type, name,
-                    display_path, source_vpath, preview_mime, previewable, metadata_json
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
+            asset_rows: list[tuple[Any, ...]] = []
+            extra_member_rows: list[tuple[int, int, str]] = []
+            for idx, item in enumerate(staged_assets, start=1):
+                seq = base_seq + idx
+                asset = item.asset
+                primary_id = item.primary_object_id
+                if primary_id is None:
+                    primary = next((m for m in asset.members if m.role == "primary"), None)
+                    primary_id = primary.object_id if primary is not None else None
+
+                if primary_id is not None and item.primary_cab_name is not None and item.primary_path_id is not None:
+                    canonical_key = f"obj:{asset.source_vpath}:{item.primary_cab_name}:{item.primary_path_id}"
+                    custom_key = None if asset.asset_key == canonical_key else asset.asset_key
+                else:
+                    custom_key = asset.asset_key
+
+                synthetic_display = f"{asset.source_vpath}/{asset.name}"
+                stored_display = None if asset.display_path == synthetic_display else asset.display_path
+                extra_meta = json.dumps(asset.metadata, ensure_ascii=False) if asset.metadata else None
+                asset_rows.append(
                     (
-                        base_seq + idx,
-                        asset.asset_key,
+                        seq,
+                        item.virtual_file_id,
+                        primary_id,
+                        custom_key,
                         asset.asset_type.value,
                         asset.name,
-                        asset.display_path,
-                        asset.source_vpath,
+                        stored_display,
                         asset.preview_mime,
                         1 if asset.previewable else 0,
-                        json.dumps(asset.metadata, ensure_ascii=False),
+                        extra_meta,
                     )
-                    for idx, asset in enumerate(logical_assets, start=1)
-                ),
-            )
+                )
+
+                for member in asset.members:
+                    if primary_id is not None and member.role == "primary" and member.object_id == primary_id:
+                        continue
+                    extra_member_rows.append((seq, member.object_id, member.role))
 
             await conn.executemany(
                 """
-                INSERT INTO temp._staging_logical_asset_members (batch_seq, object_id, role)
-                VALUES (?, ?, ?)
+                INSERT INTO temp._staging_logical_assets (
+                    batch_seq, virtual_file_id, primary_object_id, custom_key,
+                    asset_type, name, display_path, preview_mime, previewable, extra_metadata_json
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (
-                    (base_seq + idx, member.object_id, member.role)
-                    for idx, asset in enumerate(logical_assets, start=1)
-                    for member in asset.members
-                ),
+                asset_rows,
             )
+            if extra_member_rows:
+                await conn.executemany(
+                    """
+                    INSERT INTO temp._staging_logical_asset_members (batch_seq, object_id, role)
+                    VALUES (?, ?, ?)
+                    """,
+                    extra_member_rows,
+                )
 
     async def commit_snapshot_index_staging(
         self,
@@ -351,8 +498,9 @@ class AssetRepositoryMixin:
         db_plugin_id = _plugin_id_to_db(plugin_id)
         now_iso = datetime.now(UTC).isoformat()
         async with self._lock, self._transaction() as conn:
+            snapshot_key = await self._ensure_snapshot_key(conn, snapshot_id)
             await conn.execute("DELETE FROM snapshot_containers WHERE snapshot_id = ?", (snapshot_id,))
-            await conn.execute("DELETE FROM logical_assets WHERE snapshot_id = ?", (snapshot_id,))
+            await conn.execute("DELETE FROM logical_assets WHERE snapshot_key = ?", (snapshot_key,))
             await conn.execute(
                 "UPDATE snapshots SET indexed_plugin_id = ?, indexed_at = ? WHERE id = ?",
                 (db_plugin_id, now_iso, snapshot_id),
@@ -365,31 +513,41 @@ class AssetRepositoryMixin:
                 """,
                 (snapshot_id,),
             )
+
+            async with conn.execute(
+                """
+                SELECT MAX(
+                    COALESCE((SELECT MAX(id) FROM logical_assets), 0),
+                    COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'logical_assets'), 0)
+                )
+                """
+            ) as cur:
+                row = await cur.fetchone()
+            base_id = int(row[0]) if row is not None else 0
+
             await conn.execute(
                 """
                 INSERT INTO logical_assets (
-                    snapshot_id, plugin_id, asset_key, asset_type, name,
-                    display_path, source_vpath, preview_mime, previewable, metadata_json
+                    id, snapshot_key, virtual_file_id, primary_object_id, custom_key,
+                    asset_type, name, display_path, preview_mime, previewable, extra_metadata_json
                 )
                 SELECT
-                    ?, ?, asset_key, asset_type, name,
-                    display_path, source_vpath, preview_mime, previewable, metadata_json
+                    ? + batch_seq, ?, virtual_file_id, primary_object_id, custom_key,
+                    asset_type, name, display_path, preview_mime, previewable, extra_metadata_json
                 FROM temp._staging_logical_assets
                 ORDER BY batch_seq ASC
                 """,
-                (snapshot_id, db_plugin_id),
+                (base_id, snapshot_key),
             )
             await conn.execute(
                 """
                 INSERT INTO logical_asset_members (logical_asset_id, object_id, role)
-                SELECT la.id, m.object_id, m.role
-                FROM temp._staging_logical_asset_members m
-                JOIN temp._staging_logical_assets s ON s.batch_seq = m.batch_seq
-                JOIN logical_assets la ON la.asset_key = s.asset_key
-                WHERE la.snapshot_id = ?
+                SELECT ? + batch_seq, object_id, role
+                FROM temp._staging_logical_asset_members
+                WHERE 1 = 1
                 ON CONFLICT (logical_asset_id, object_id, role) DO NOTHING
                 """,
-                (snapshot_id,),
+                (base_id,),
             )
 
     async def cleanup_snapshot_index_staging(self) -> None:
@@ -477,12 +635,13 @@ class AssetRepositoryMixin:
             conn = self._require_conn()
             async with conn.execute(
                 f"""
-                SELECT ao.class_name, COUNT(*) AS count
+                SELECT oc.name AS class_name, COUNT(*) AS count
                 FROM (SELECT DISTINCT container_id FROM snapshot_containers WHERE snapshot_id = ?) sc
                 JOIN asset_objects ao ON ao.container_id = sc.container_id
+                JOIN object_classes oc ON oc.id = ao.class_id
                 {where_sql}
-                GROUP BY ao.class_name
-                ORDER BY count DESC, ao.class_name ASC
+                GROUP BY ao.class_id
+                ORDER BY count DESC, oc.name ASC
                 """,
                 params,
             ) as cur:
@@ -500,22 +659,25 @@ class AssetRepositoryMixin:
         limit: int,
     ) -> tuple[list[AssetObjectRecord], int]:
         """Lists deduplicated native objects belonging to indexed containers in a snapshot."""
-        clauses: list[str] = []
-        filter_params: list[Any] = []
-        if container_id is not None:
-            clauses.append("ao.container_id = ?")
-            filter_params.append(container_id)
-        if class_name is not None:
-            clauses.append("ao.class_name = ?")
-            filter_params.append(class_name)
-        if query:
-            pattern = f"%{escape_like(query)}%"
-            clauses.append("(ao.name LIKE ? ESCAPE '\\' OR COALESCE(ao.container_path, '') LIKE ? ESCAPE '\\')")
-            filter_params.extend([pattern, pattern])
-        where_sql = " AND ".join(clauses) or "1 = 1"
-
         async with self._lock:
             conn = self._require_conn()
+            clauses: list[str] = []
+            filter_params: list[Any] = []
+            if container_id is not None:
+                clauses.append("ao.container_id = ?")
+                filter_params.append(container_id)
+            if class_name is not None:
+                class_id = await self._lookup_dict_id(conn, "object_classes", self._class_id_cache, class_name)
+                if class_id is None:
+                    return [], 0
+                clauses.append("ao.class_id = ?")
+                filter_params.append(class_id)
+            if query:
+                pattern = f"%{escape_like(query)}%"
+                clauses.append("(ao.name LIKE ? ESCAPE '\\' OR COALESCE(ao.container_path, '') LIKE ? ESCAPE '\\')")
+                filter_params.extend([pattern, pattern])
+            where_sql = " AND ".join(clauses) or "1 = 1"
+
             total = await count_rows(
                 conn,
                 "(SELECT DISTINCT container_id FROM snapshot_containers WHERE snapshot_id = ?) sc "
@@ -526,10 +688,9 @@ class AssetRepositoryMixin:
             if total == 0:
                 return [], 0
 
-            cols = prefixed_columns(_ASSET_OBJECT_COLUMNS, "ao.")
             async with conn.execute(
                 f"""
-                SELECT {cols}, sc.source_vpath
+                SELECT {_ASSET_OBJECT_SELECT}, sc.source_vpath
                 FROM (
                     SELECT sc_inner.container_id, MIN(vf.path) AS source_vpath
                     FROM snapshot_containers sc_inner
@@ -538,6 +699,7 @@ class AssetRepositoryMixin:
                     GROUP BY sc_inner.container_id
                 ) sc
                 JOIN asset_objects ao ON ao.container_id = sc.container_id
+                {_ASSET_OBJECT_JOINS}
                 WHERE {where_sql}
                 ORDER BY sc.source_vpath ASC, ao.id ASC
                 LIMIT ? OFFSET ?
@@ -556,11 +718,11 @@ class AssetRepositoryMixin:
         """Returns outgoing and incoming technical dependency edges resolved within a snapshot."""
         async with self._lock:
             conn = self._require_conn()
-            obj_cols = prefixed_columns(_ASSET_OBJECT_COLUMNS, "ao.")
             async with conn.execute(
                 f"""
-                SELECT {obj_cols}, vf.path AS source_vpath
+                SELECT {_ASSET_OBJECT_SELECT}, ao.cab_id, vf.path AS source_vpath
                 FROM asset_objects ao
+                {_ASSET_OBJECT_JOINS}
                 JOIN snapshot_containers sc ON sc.container_id = ao.container_id AND sc.snapshot_id = ?
                 JOIN virtual_files vf ON vf.id = sc.virtual_file_id
                 WHERE ao.id = ?
@@ -579,17 +741,18 @@ class AssetRepositoryMixin:
                 )
 
             obj = self._row_to_asset_object(obj_row)
+            obj_cab_id = int(obj_row["cab_id"])
 
             async with conn.execute(
                 """
                 SELECT
                     d.source_object_id,
-                    d.target_cab_name,
+                    t_cn.name AS target_cab_name,
                     d.target_path_id,
-                    d.relation,
+                    dr.name AS relation,
                     t_ao.id AS resolved_target_object_id,
                     t_ao.name AS target_name,
-                    t_ao.class_name AS target_class_name,
+                    t_oc.name AS target_class_name,
                     (
                         SELECT MIN(vf2.path)
                         FROM snapshot_containers sc2
@@ -597,11 +760,13 @@ class AssetRepositoryMixin:
                         WHERE sc2.snapshot_id = ? AND sc2.container_id = t_ao.container_id
                     ) AS target_vpath
                 FROM asset_dependencies d
+                JOIN cab_names t_cn ON t_cn.id = d.target_cab_id
+                JOIN dependency_relations dr ON dr.id = d.relation_id
                 LEFT JOIN asset_objects t_ao
                     ON t_ao.id = (
                         SELECT ao_cand.id
                         FROM asset_objects ao_cand
-                        WHERE ao_cand.cab_name = d.target_cab_name
+                        WHERE ao_cand.cab_id = d.target_cab_id
                             AND ao_cand.path_id = d.target_path_id
                             AND EXISTS (
                                 SELECT 1
@@ -611,8 +776,9 @@ class AssetRepositoryMixin:
                         ORDER BY (ao_cand.container_id = ?) DESC, ao_cand.id ASC
                         LIMIT 1
                     )
+                LEFT JOIN object_classes t_oc ON t_oc.id = t_ao.class_id
                 WHERE d.source_object_id = ?
-                ORDER BY d.id ASC
+                ORDER BY d.target_cab_id ASC, d.target_path_id ASC, d.relation_id ASC
                 """,
                 (snapshot_id, snapshot_id, obj.container_id, object_id),
             ) as cur:
@@ -644,22 +810,22 @@ class AssetRepositoryMixin:
                 SELECT
                     d.source_object_id,
                     s_ao.name AS source_name,
-                    s_ao.class_name AS source_class_name,
+                    s_oc.name AS source_class_name,
                     MIN(s_vf.path) AS source_vpath,
-                    d.target_cab_name,
-                    d.target_path_id,
-                    d.relation
+                    dr.name AS relation
                 FROM asset_dependencies d
+                JOIN dependency_relations dr ON dr.id = d.relation_id
                 JOIN asset_objects s_ao ON s_ao.id = d.source_object_id
+                JOIN object_classes s_oc ON s_oc.id = s_ao.class_id
                 JOIN snapshot_containers s_sc ON s_sc.container_id = s_ao.container_id AND s_sc.snapshot_id = ?
                 JOIN virtual_files s_vf ON s_vf.id = s_sc.virtual_file_id
-                WHERE d.target_cab_name = ?
+                WHERE d.target_cab_id = ?
                     AND d.target_path_id = ?
-                    AND (s_ao.cab_name != d.target_cab_name OR s_ao.container_id = ?)
-                GROUP BY d.id
-                ORDER BY d.id ASC
+                    AND (s_ao.cab_id != d.target_cab_id OR s_ao.container_id = ?)
+                GROUP BY d.source_object_id, d.target_cab_id, d.target_path_id, d.relation_id
+                ORDER BY d.source_object_id ASC, d.relation_id ASC
                 """,
-                (snapshot_id, obj.cab_name, obj.path_id, obj.container_id),
+                (snapshot_id, obj_cab_id, obj.path_id, obj.container_id),
             ) as cur:
                 incoming = [
                     ObjectDependencyEdge(
@@ -667,8 +833,8 @@ class AssetRepositoryMixin:
                         source_name=str(row["source_name"]),
                         source_class_name=str(row["source_class_name"]),
                         source_vpath=str(row["source_vpath"]),
-                        target_cab_name=str(row["target_cab_name"]),
-                        target_path_id=int(row["target_path_id"]),
+                        target_cab_name=obj.cab_name,
+                        target_path_id=obj.path_id,
                         relation=str(row["relation"]),
                         resolved_target_object_id=obj.id,
                         target_name=obj.name,
@@ -680,41 +846,68 @@ class AssetRepositoryMixin:
 
             return ObjectDependenciesResult(object=obj, outgoing=outgoing, incoming=incoming)
 
-    def _build_logical_assets_query(
+    def _build_logical_assets_filter(
         self,
         *,
         snapshot_id: str,
+        snapshot_key: int,
         asset_type: LogicalAssetType | None,
         query: str,
-    ) -> tuple[str, str, str, list[Any]] | None:
-        use_fts = len(query) >= 3
-        alias = "la." if use_fts else ""
-        from_sql = (
-            "logical_assets_fts JOIN logical_assets la ON la.id = logical_assets_fts.rowid"
-            if use_fts
-            else "logical_assets"
-        )
-        clauses = [f"{alias}snapshot_id = ?"]
-        params: list[Any] = [snapshot_id]
-
-        if use_fts:
+    ) -> tuple[str, str, list[Any]] | None:
+        """Builds `(from_sql, where_sql, params)` yielding matching `logical_assets` aliased as `la`."""
+        if len(query) >= 3:
             fts_expr = format_fts_phrase(query)
-            if fts_expr is None:
+            vpath_fts_expr = format_fts_phrase(query, column="path")
+            if fts_expr is None or vpath_fts_expr is None:
                 return None
-            clauses.append("logical_assets_fts MATCH ?")
-            params.append(fts_expr)
-        elif query:
+            type_clause_f = " AND la_f.asset_type = ?" if asset_type is not None else ""
+            type_clause_v = " AND la_v.asset_type = ?" if asset_type is not None else ""
+            params: list[Any] = [fts_expr, snapshot_key]
+            if asset_type is not None:
+                params.append(asset_type.value)
+            params.extend([vpath_fts_expr, snapshot_id])
+            if asset_type is not None:
+                params.append(asset_type.value)
+            from_sql = f"""
+                (
+                    SELECT la_f.id
+                    FROM logical_assets_fts
+                    JOIN logical_assets la_f ON la_f.id = logical_assets_fts.rowid
+                    WHERE logical_assets_fts MATCH ? AND la_f.snapshot_key = ?{type_clause_f}
+                    UNION
+                    SELECT la_v.id
+                    FROM virtual_files_fts
+                    JOIN virtual_files vf_f ON vf_f.id = virtual_files_fts.rowid
+                    JOIN logical_assets la_v ON la_v.virtual_file_id = vf_f.id
+                    WHERE virtual_files_fts MATCH ? AND vf_f.snapshot_id = ?{type_clause_v}
+                ) matched
+                JOIN logical_assets la ON la.id = matched.id
+            """
+            return from_sql, "1 = 1", params
+
+        if query:
             pattern = f"%{escape_like(query)}%"
-            clauses.append(
-                "(name LIKE ? ESCAPE '\\' OR display_path LIKE ? ESCAPE '\\' OR source_vpath LIKE ? ESCAPE '\\')"
+            clauses = [
+                "la.snapshot_key = ?",
+                "(la.name LIKE ? ESCAPE '\\' OR COALESCE(la.display_path, '') LIKE ? ESCAPE '\\' "
+                "OR vf_q.path LIKE ? ESCAPE '\\')",
+            ]
+            params = [snapshot_key, pattern, pattern, pattern]
+            if asset_type is not None:
+                clauses.append("la.asset_type = ?")
+                params.append(asset_type.value)
+            return (
+                "logical_assets la JOIN virtual_files vf_q ON vf_q.id = la.virtual_file_id",
+                " AND ".join(clauses),
+                params,
             )
-            params.extend([pattern, pattern, pattern])
 
+        clauses = ["la.snapshot_key = ?"]
+        params = [snapshot_key]
         if asset_type is not None:
-            clauses.append(f"{alias}asset_type = ?")
+            clauses.append("la.asset_type = ?")
             params.append(asset_type.value)
-
-        return from_sql, " AND ".join(clauses), alias, params
+        return "logical_assets la", " AND ".join(clauses), params
 
     async def list_logical_assets(
         self,
@@ -725,30 +918,42 @@ class AssetRepositoryMixin:
         offset: int,
         limit: int,
     ) -> tuple[list[LogicalAssetRecord], int]:
-        """Lists or searches snapshot logical assets with FTS5 trigram and LIKE fallback."""
-        built = self._build_logical_assets_query(
-            snapshot_id=snapshot_id,
-            asset_type=asset_type,
-            query=query,
-        )
-        if built is None:
-            return [], 0
-        from_sql, where_sql, alias, params = built
-
+        """Lists or searches snapshot logical assets with federated FTS5 trigram and LIKE fallback."""
         async with self._lock:
             conn = self._require_conn()
+            snapshot_key = await self._lookup_dict_id(
+                conn, "snapshot_keys", self._snapshot_key_cache, snapshot_id, key_col="snapshot_id"
+            )
+            if snapshot_key is None:
+                return [], 0
+
+            built = self._build_logical_assets_filter(
+                snapshot_id=snapshot_id,
+                snapshot_key=snapshot_key,
+                asset_type=asset_type,
+                query=query,
+            )
+            if built is None:
+                return [], 0
+            from_sql, where_sql, params = built
+
             total = await count_rows(conn, from_sql, where_sql, params)
             if total == 0:
                 return [], 0
 
-            cols = prefixed_columns(_LOGICAL_ASSET_COLUMNS, alias)
             async with conn.execute(
                 f"""
-                SELECT {cols}
-                FROM {from_sql}
-                WHERE {where_sql}
-                ORDER BY {alias}asset_type ASC, {alias}display_path ASC, {alias}id ASC
-                LIMIT ? OFFSET ?
+                SELECT {_LOGICAL_ASSET_SELECT}
+                FROM (
+                    SELECT la.id
+                    FROM {from_sql}
+                    WHERE {where_sql}
+                    ORDER BY la.asset_type ASC, la.name ASC, la.id ASC
+                    LIMIT ? OFFSET ?
+                ) page
+                JOIN logical_assets la ON la.id = page.id
+                {_LOGICAL_ASSET_HYDRATION_JOINS}
+                ORDER BY la.asset_type ASC, la.name ASC, la.id ASC
                 """,
                 (*params, limit, offset),
             ) as cur:
@@ -760,15 +965,20 @@ class AssetRepositoryMixin:
         async with self._lock:
             conn = self._require_conn()
             async with conn.execute(
-                f"SELECT {_LOGICAL_ASSET_COLUMNS} FROM logical_assets WHERE id = ?",
+                f"""
+                SELECT {_LOGICAL_ASSET_SELECT}
+                FROM logical_assets la
+                {_LOGICAL_ASSET_HYDRATION_JOINS}
+                WHERE la.id = ?
+                """,
                 (asset_id,),
             ) as cur:
                 row = await cur.fetchone()
             if row is None:
                 return None
 
-            members_map = await self._fetch_members_batch(conn, {asset_id: str(row["source_vpath"])})
-            return self._row_to_logical_asset_detail(row, members_map.get(asset_id, []))
+            extra_map = await self._fetch_extra_members_batch(conn, {asset_id: str(row["source_vpath"])})
+            return self._row_to_logical_asset_detail(row, extra_map.get(asset_id, []))
 
     async def list_logical_asset_details_for_export(
         self,
@@ -781,6 +991,18 @@ class AssetRepositoryMixin:
         """Batch-loads matching logical asset details and members under a single lock."""
         async with self._lock:
             conn = self._require_conn()
+            snapshot_key = await self._lookup_dict_id(
+                conn, "snapshot_keys", self._snapshot_key_cache, snapshot_id, key_col="snapshot_id"
+            )
+            if snapshot_key is None:
+                if asset_ids:
+                    raise UniLoomError(
+                        ErrorCode.ASSET_NOT_FOUND,
+                        f"Logical asset {asset_ids[0]} not found in snapshot '{snapshot_id}'",
+                        details={"asset_id": asset_ids[0], "snapshot_id": snapshot_id},
+                    )
+                return []
+
             rows: list[aiosqlite.Row] = []
             if asset_ids is not None:
                 if not asset_ids:
@@ -789,9 +1011,13 @@ class AssetRepositoryMixin:
                 for batch in _chunked(asset_ids):
                     placeholders = ",".join("?" for _ in batch)
                     async with conn.execute(
-                        f"SELECT {_LOGICAL_ASSET_COLUMNS} FROM logical_assets "
-                        f"WHERE snapshot_id = ? AND id IN ({placeholders})",
-                        (snapshot_id, *batch),
+                        f"""
+                        SELECT {_LOGICAL_ASSET_SELECT}
+                        FROM logical_assets la
+                        {_LOGICAL_ASSET_HYDRATION_JOINS}
+                        WHERE la.snapshot_key = ? AND la.id IN ({placeholders})
+                        """,
+                        (snapshot_key, *batch),
                     ) as cur:
                         for r in await cur.fetchall():
                             row_by_id[int(r["id"])] = r
@@ -805,21 +1031,22 @@ class AssetRepositoryMixin:
                         )
                     rows.append(matched)
             else:
-                built = self._build_logical_assets_query(
+                built = self._build_logical_assets_filter(
                     snapshot_id=snapshot_id,
+                    snapshot_key=snapshot_key,
                     asset_type=asset_type,
                     query=query,
                 )
                 if built is None:
                     return []
-                from_sql, where_sql, alias, params = built
-                cols = prefixed_columns(_LOGICAL_ASSET_COLUMNS, alias)
+                from_sql, where_sql, params = built
                 async with conn.execute(
                     f"""
-                    SELECT {cols}
+                    SELECT {_LOGICAL_ASSET_SELECT}
                     FROM {from_sql}
+                    {_LOGICAL_ASSET_HYDRATION_JOINS}
                     WHERE {where_sql}
-                    ORDER BY {alias}asset_type ASC, {alias}display_path ASC, {alias}id ASC
+                    ORDER BY la.asset_type ASC, la.name ASC, la.id ASC
                     """,
                     params,
                 ) as cur:
@@ -829,8 +1056,8 @@ class AssetRepositoryMixin:
                 return []
 
             vpath_by_id = {int(r["id"]): str(r["source_vpath"]) for r in rows}
-            members_map = await self._fetch_members_batch(conn, vpath_by_id)
-            return [self._row_to_logical_asset_detail(r, members_map.get(int(r["id"]), [])) for r in rows]
+            extra_map = await self._fetch_extra_members_batch(conn, vpath_by_id)
+            return [self._row_to_logical_asset_detail(r, extra_map.get(int(r["id"]), [])) for r in rows]
 
     async def get_snapshot_file_location(self, snapshot_id: str, vpath: str) -> tuple[str, str] | None:
         """Resolves `(mount_id, local_path)` for a file path inside a snapshot."""
@@ -875,25 +1102,31 @@ class AssetRepositoryMixin:
         container_id: int,
     ) -> list[AssetObjectRecord]:
         async with conn.execute(
-            f"SELECT {_ASSET_OBJECT_COLUMNS} FROM asset_objects WHERE container_id = ? ORDER BY id ASC",
+            f"""
+            SELECT {_ASSET_OBJECT_SELECT}
+            FROM asset_objects ao
+            {_ASSET_OBJECT_JOINS}
+            WHERE ao.container_id = ?
+            ORDER BY ao.id ASC
+            """,
             (container_id,),
         ) as cur:
             return [self._row_to_asset_object(r) for r in await cur.fetchall()]
 
-    async def _fetch_members_batch(
+    async def _fetch_extra_members_batch(
         self,
         conn: aiosqlite.Connection,
         vpath_by_id: dict[int, str],
     ) -> dict[int, list[LogicalAssetMemberRecord]]:
         grouped: dict[int, list[LogicalAssetMemberRecord]] = defaultdict(list)
-        obj_cols = prefixed_columns(_ASSET_OBJECT_COLUMNS, "ao.")
         for batch in _chunked(list(vpath_by_id)):
             placeholders = ",".join("?" for _ in batch)
             async with conn.execute(
                 f"""
-                SELECT m.logical_asset_id, m.role, {obj_cols}
+                SELECT m.logical_asset_id, m.role, {_ASSET_OBJECT_SELECT}
                 FROM logical_asset_members m
                 JOIN asset_objects ao ON ao.id = m.object_id
+                {_ASSET_OBJECT_JOINS}
                 WHERE m.logical_asset_id IN ({placeholders})
                 ORDER BY m.logical_asset_id ASC, m.role ASC, ao.id ASC
                 """,
@@ -951,25 +1184,59 @@ class AssetRepositoryMixin:
 
     @staticmethod
     def _row_to_logical_asset(row: aiosqlite.Row) -> LogicalAssetRecord:
+        source_vpath = str(row["source_vpath"])
+        name = str(row["name"])
+        display_path = str(row["display_path"]) if row["display_path"] is not None else f"{source_vpath}/{name}"
+        if row["custom_key"] is not None:
+            asset_key = str(row["custom_key"])
+        else:
+            asset_key = f"obj:{source_vpath}:{row['primary_cab_name']}:{row['primary_path_id']}"
+
+        metadata: dict[str, Any] = json.loads(row["primary_metadata_json"]) if row["primary_metadata_json"] else {}
+        if row["primary_class_name"] is not None:
+            metadata["class_name"] = str(row["primary_class_name"])
+        if row["primary_container_type"] is not None:
+            metadata["container_type"] = str(row["primary_container_type"])
+        if row["extra_metadata_json"]:
+            metadata.update(json.loads(row["extra_metadata_json"]))
+
         return LogicalAssetRecord(
             id=int(row["id"]),
             snapshot_id=str(row["snapshot_id"]),
             plugin_id=_db_to_plugin_id(row["plugin_id"]),
-            asset_key=str(row["asset_key"]),
+            asset_key=asset_key,
             asset_type=LogicalAssetType(row["asset_type"]),
-            name=str(row["name"]),
-            display_path=str(row["display_path"]),
-            source_vpath=str(row["source_vpath"]),
+            name=name,
+            display_path=display_path,
+            source_vpath=source_vpath,
             preview_mime=str(row["preview_mime"]) if row["preview_mime"] is not None else None,
             previewable=bool(row["previewable"]),
-            metadata=json.loads(row["metadata_json"]) if row["metadata_json"] else {},
+            metadata=metadata,
         )
 
     @classmethod
     def _row_to_logical_asset_detail(
         cls,
         row: aiosqlite.Row,
-        members: list[LogicalAssetMemberRecord],
+        extra_members: list[LogicalAssetMemberRecord],
     ) -> LogicalAssetDetail:
         base = cls._row_to_logical_asset(row)
+        members = list(extra_members)
+        if row["primary_object_id"] is not None:
+            primary_obj = AssetObjectRecord(
+                id=int(row["primary_object_id"]),
+                container_id=int(row["primary_container_id"]),
+                cab_name=str(row["primary_cab_name"]),
+                path_id=int(row["primary_path_id"]),
+                class_name=str(row["primary_class_name"]),
+                name=str(row["primary_name"]),
+                container_path=(
+                    str(row["primary_container_path"]) if row["primary_container_path"] is not None else None
+                ),
+                byte_size=int(row["primary_byte_size"]),
+                metadata=json.loads(row["primary_metadata_json"]) if row["primary_metadata_json"] else {},
+                source_vpath=base.source_vpath,
+            )
+            members.append(LogicalAssetMemberRecord(role="primary", object=primary_obj))
+            members.sort(key=lambda item: (item.role, item.object.id))
         return LogicalAssetDetail(**base.model_dump(), members=members)

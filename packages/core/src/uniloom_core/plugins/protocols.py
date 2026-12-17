@@ -65,7 +65,12 @@ class AssembledMember:
 
 @dataclass(slots=True)
 class AssembledLogicalAsset:
-    """Logical asset produced by a plugin for a snapshot."""
+    """Logical asset produced by a plugin for a snapshot.
+
+    `metadata` stores plugin-specific delta/override fields; on read, storage hydrates
+    and merges the primary native object's metadata (`class_name`, `container_type`, etc.)
+    underneath `metadata`.
+    """
 
     asset_key: str
     asset_type: LogicalAssetType
