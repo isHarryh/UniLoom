@@ -3,7 +3,9 @@
 """Tests for standalone AppContext, dual-mode `.uniloom/` workspaces, scanning, and VFS queries."""
 
 import asyncio
+import os
 from pathlib import Path
+from typing import Any
 
 import pytest
 from uniloom_core.context import AppContext
@@ -175,3 +177,53 @@ async def test_close_workspace_rejects_while_job_active(tmp_path: Path) -> None:
         release.set()
         await ctx.jobs.wait_for_job(job_info.id)
         await ctx.workspaces.close_workspace(summary.id)
+
+
+async def test_mount_and_scan_surface_permission_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ws_dir = tmp_path / "ws_perm"
+    blocked_root = tmp_path / "blocked_mount"
+    blocked_root.mkdir()
+
+    ok_root = tmp_path / "ok_mount"
+    _write_bytes(ok_root / "visible.ab", b"ok")
+    blocked_sub = ok_root / "restricted_sub"
+    _write_bytes(blocked_sub / "hidden.ab", b"secret")
+
+    real_scandir = os.scandir
+    blocked_paths: set[Path] = {blocked_root.resolve(), blocked_sub.resolve()}
+
+    def _guarded_scandir(path: os.PathLike[str] | str = ".") -> Any:
+        if Path(path).resolve() in blocked_paths:
+            raise PermissionError(1, "Operation not permitted", str(path))
+        return real_scandir(path)
+
+    async with AppContext.create(discover_plugins=False) as ctx:
+        summary = await ctx.workspaces.open_workspace(
+            OpenWorkspaceInput(
+                workspace_dir=str(ws_dir),
+                mounts=[AddMountInput(path=str(ok_root), priority=0)],
+            )
+        )
+
+        monkeypatch.setattr(os, "scandir", _guarded_scandir)
+
+        # Adding an unreadable mount root fails immediately with MOUNT_INVALID_PATH.
+        with pytest.raises(UniLoomError) as add_err:
+            await ctx.workspaces.add_mount(summary.id, AddMountInput(path=str(blocked_root), priority=1))
+        assert add_err.value.code == ErrorCode.MOUNT_INVALID_PATH
+
+        # Scanning with an unreadable subdirectory completes on readable files and records a warning.
+        scan_sub = await ctx.jobs.wait_for_job((await ctx.workspaces.start_scan_job(summary.id)).job_id)
+        assert scan_sub.status == JobStatus.COMPLETED
+        assert scan_sub.result["file_count"] == 1
+        assert any("restricted_sub" in w for w in scan_sub.warnings)
+
+        # If an already-mounted root later loses read permission, scanning fails loudly instead of returning 0 files.
+        blocked_paths.add(ok_root.resolve())
+        scan_root = await ctx.jobs.wait_for_job((await ctx.workspaces.start_scan_job(summary.id)).job_id)
+        assert scan_root.status == JobStatus.FAILED
+        assert scan_root.error is not None
+        assert "not readable" in scan_root.error.lower()

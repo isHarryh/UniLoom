@@ -5,6 +5,7 @@ description = "UniLoom monorepo workspace root"
 requires-python = ">=3.12,<4"
 dependencies = [
     "uniloom-core",
+    "uniloom-plugin-arknights",
     "uniloom-server",
 ]
 
@@ -20,11 +21,13 @@ dev = [
 [tool.uv.workspace]
 members = [
     "packages/core",
+    "packages/plugins/arknights",
     "packages/server",
 ]
 
 [tool.uv.sources]
 uniloom-core = { workspace = true }
+uniloom-plugin-arknights = { workspace = true }
 uniloom-server = { workspace = true }
 
 [tool.ruff]
@@ -44,4 +47,4 @@ include = ["packages"]
 strict = true
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
-testpaths = ["packages/*/tests"]
+testpaths = ["packages/*/tests", "packages/plugins/*/tests"]

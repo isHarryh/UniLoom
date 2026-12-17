@@ -6,14 +6,18 @@ import asyncio
 from importlib import metadata
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import aiosqlite
 import pytest
 from uniloom_core.context import AppContext
 from uniloom_core.errors import ErrorCode, UniLoomError
 from uniloom_core.models import (
+    AddMountInput,
     ContainerStatus,
     ContainerType,
+    JobStatus,
+    LogicalAssetListInput,
     LogicalAssetType,
     OpenWorkspaceInput,
     ProbeResult,
@@ -22,6 +26,7 @@ from uniloom_core.models import (
     VfsEntryType,
     VfsSearchField,
 )
+from uniloom_core.pipeline import indexer
 from uniloom_core.plugins.protocols import (
     AssembledLogicalAsset,
     AssembledMember,
@@ -132,32 +137,35 @@ async def test_local_blobs_reuse_hash_deduplicate_objects_and_reset_on_change(tm
         )
         reused_container, _ = reused["same-sha256-digest"]
         assert reused_container.id == container.id
-        await db.replace_snapshot_index(
-            snapshot_id="snap-1",
-            plugin_id=None,
-            bindings=[(files[0].virtual_file_id, container.id), (files[1].virtual_file_id, container.id)],
-            logical_assets=[
-                AssembledLogicalAsset(
-                    asset_key="k1",
-                    asset_type=LogicalAssetType.IMAGE,
-                    name='img_"100%"_ok',
-                    display_path='dir/img_"100%"_ok.png',
-                    source_vpath="a.ab",
-                    preview_mime="image/png",
-                    previewable=True,
-                    members=[AssembledMember(object_id=objs[0].id)],
-                ),
-                AssembledLogicalAsset(
-                    asset_key="k2",
-                    asset_type=LogicalAssetType.MESH,
-                    name="cube_mesh",
-                    display_path="dir/cube_mesh",
-                    source_vpath="a.ab",
-                    previewable=False,
-                    members=[AssembledMember(object_id=objs[0].id)],
-                ),
-            ],
-        )
+        await db.begin_snapshot_index_staging()
+        try:
+            await db.stage_snapshot_index_batch(
+                bindings=[(files[0].virtual_file_id, container.id), (files[1].virtual_file_id, container.id)],
+                logical_assets=[
+                    AssembledLogicalAsset(
+                        asset_key="k1",
+                        asset_type=LogicalAssetType.IMAGE,
+                        name='img_"100%"_ok',
+                        display_path='dir/img_"100%"_ok.png',
+                        source_vpath="a.ab",
+                        preview_mime="image/png",
+                        previewable=True,
+                        members=[AssembledMember(object_id=objs[0].id)],
+                    ),
+                    AssembledLogicalAsset(
+                        asset_key="k2",
+                        asset_type=LogicalAssetType.MESH,
+                        name="cube_mesh",
+                        display_path="dir/cube_mesh",
+                        source_vpath="a.ab",
+                        previewable=False,
+                        members=[AssembledMember(object_id=objs[0].id)],
+                    ),
+                ],
+            )
+            await db.commit_snapshot_index_staging(snapshot_id="snap-1", plugin_id=None)
+        finally:
+            await db.cleanup_snapshot_index_staging()
 
         listed_objs, obj_total = await db.list_asset_objects(
             snapshot_id="snap-1", container_id=None, class_name=None, query="", offset=0, limit=10
@@ -387,3 +395,72 @@ async def test_search_fts5_quotes_nul_empty_and_like_escapes(tmp_path: Path) -> 
         assert {i.name for i in u_items} == {"under_score.ab", "c_100%.ab"}
     finally:
         await db.close()
+
+
+async def test_batched_staging_and_rollback_atomicity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    src_dir = tmp_path / "src_files"
+    src_dir.mkdir()
+    for i in range(5):
+        (src_dir / f"note_{i}.txt").write_text(f"payload {i}", encoding="utf-8")
+
+    monkeypatch.setattr(indexer, "_INDEX_BATCH_SIZE", 2)
+    monkeypatch.setattr(indexer, "_STAGE_BATCH_FILES", 2)
+
+    stage_calls = 0
+    original_stage = WorkspaceDatabase.stage_snapshot_index_batch
+
+    async def _counting_stage(self: WorkspaceDatabase, **kwargs: Any) -> None:
+        nonlocal stage_calls
+        stage_calls += 1
+        await original_stage(self, **kwargs)
+
+    monkeypatch.setattr(WorkspaceDatabase, "stage_snapshot_index_batch", _counting_stage)
+
+    async with AppContext.create(discover_plugins=False) as ctx:
+        ws = await ctx.workspaces.open_workspace(
+            OpenWorkspaceInput(
+                workspace_dir=str(tmp_path / "ws_staged"),
+                mounts=[AddMountInput(path=str(src_dir), priority=0)],
+            )
+        )
+        scan = await ctx.workspaces.start_scan_job(ws.id, ScanWorkspaceInput(auto_index=True))
+        job = await ctx.jobs.wait_for_job(scan.job_id)
+        assert job.status == JobStatus.COMPLETED
+        assert job.result["logical_asset_count"] == 5
+        # 5 files with batch size 2 => 3 stage flushes (2 + 2 + 1).
+        assert stage_calls == 3
+
+        page = await ctx.assets.list_logical_assets(ws.id, LogicalAssetListInput(limit=20))
+        assert page.total == 5
+        assert {a.name for a in page.items} == {f"note_{i}.txt" for i in range(5)}
+        for asset in page.items:
+            detail = await ctx.assets.get_logical_asset(ws.id, asset.id)
+            assert len(detail.members) == 1
+            assert detail.members[0].role == "primary"
+
+        # FTS5 triggers fired cleanly during atomic commit.
+        search_page = await ctx.assets.list_logical_assets(ws.id, LogicalAssetListInput(query="note_3", limit=20))
+        assert search_page.total == 1
+        assert search_page.items[0].name == "note_3.txt"
+
+        # Mid-indexing failure after staging batch 1 must keep the committed snapshot index intact.
+        fail_after = 0
+
+        async def _failing_stage(self: WorkspaceDatabase, **kwargs: Any) -> None:
+            nonlocal fail_after
+            fail_after += 1
+            await original_stage(self, **kwargs)
+            if fail_after >= 2:
+                raise RuntimeError("Simulated mid-index failure")
+
+        monkeypatch.setattr(WorkspaceDatabase, "stage_snapshot_index_batch", _failing_stage)
+        reidx = await ctx.assets.start_index_job(ws.id)
+        failed_job = await ctx.jobs.wait_for_job(reidx.job_id)
+        assert failed_job.status == JobStatus.FAILED
+
+        after_fail = await ctx.assets.list_logical_assets(ws.id, LogicalAssetListInput(limit=20))
+        assert after_fail.total == 5
+        assert {a.name for a in after_fail.items} == {f"note_{i}.txt" for i in range(5)}

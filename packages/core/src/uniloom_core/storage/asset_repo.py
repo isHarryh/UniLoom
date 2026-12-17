@@ -243,49 +243,79 @@ class AssetRepositoryMixin:
         container.object_count = len(objects)
         return container, objects
 
-    async def replace_snapshot_index(
-        self,
-        *,
-        snapshot_id: str,
-        plugin_id: str | None,
-        bindings: list[tuple[int, int]],
-        logical_assets: list[AssembledLogicalAsset],
-    ) -> None:
-        """Atomically replaces snapshot container bindings and assembled logical assets."""
-        db_plugin_id = _plugin_id_to_db(plugin_id)
-        now_iso = datetime.now(UTC).isoformat()
+    async def begin_snapshot_index_staging(self) -> None:
+        """Initializes connection-local TEMP staging tables for batched snapshot indexing."""
         async with self._lock, self._transaction() as conn:
-            await conn.execute("DELETE FROM snapshot_containers WHERE snapshot_id = ?", (snapshot_id,))
-            await conn.execute("DELETE FROM logical_assets WHERE snapshot_id = ?", (snapshot_id,))
+            await self._drop_staging_tables(conn)
             await conn.execute(
-                "UPDATE snapshots SET indexed_plugin_id = ?, indexed_at = ? WHERE id = ?",
-                (db_plugin_id, now_iso, snapshot_id),
+                """
+                CREATE TEMP TABLE _staging_snapshot_containers (
+                    virtual_file_id INTEGER NOT NULL,
+                    container_id INTEGER NOT NULL
+                )
+                """
+            )
+            await conn.execute(
+                """
+                CREATE TEMP TABLE _staging_logical_assets (
+                    batch_seq INTEGER PRIMARY KEY,
+                    asset_key TEXT NOT NULL,
+                    asset_type TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    display_path TEXT NOT NULL,
+                    source_vpath TEXT NOT NULL,
+                    preview_mime TEXT,
+                    previewable INTEGER NOT NULL,
+                    metadata_json TEXT NOT NULL
+                )
+                """
+            )
+            await conn.execute(
+                """
+                CREATE TEMP TABLE _staging_logical_asset_members (
+                    batch_seq INTEGER NOT NULL,
+                    object_id INTEGER NOT NULL,
+                    role TEXT NOT NULL
+                )
+                """
             )
 
+    async def stage_snapshot_index_batch(
+        self,
+        *,
+        bindings: Sequence[tuple[int, int]],
+        logical_assets: Sequence[AssembledLogicalAsset],
+    ) -> None:
+        """Appends one batch of container bindings and assembled logical assets to TEMP staging tables."""
+        if not bindings and not logical_assets:
+            return
+        async with self._lock, self._transaction() as conn:
             if bindings:
                 await conn.executemany(
                     """
-                    INSERT INTO snapshot_containers (snapshot_id, virtual_file_id, container_id)
-                    VALUES (?, ?, ?)
+                    INSERT INTO temp._staging_snapshot_containers (virtual_file_id, container_id)
+                    VALUES (?, ?)
                     """,
-                    [(snapshot_id, vf_id, container_id) for vf_id, container_id in bindings],
+                    bindings,
                 )
-
             if not logical_assets:
                 return
 
+            async with conn.execute("SELECT COALESCE(MAX(batch_seq), 0) FROM temp._staging_logical_assets") as cur:
+                row = await cur.fetchone()
+            base_seq = int(row[0]) if row is not None else 0
+
             await conn.executemany(
                 """
-                INSERT INTO logical_assets (
-                    snapshot_id, plugin_id, asset_key, asset_type, name,
+                INSERT INTO temp._staging_logical_assets (
+                    batch_seq, asset_key, asset_type, name,
                     display_path, source_vpath, preview_mime, previewable, metadata_json
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                [
+                (
                     (
-                        snapshot_id,
-                        db_plugin_id,
+                        base_seq + idx,
                         asset.asset_key,
                         asset.asset_type.value,
                         asset.name,
@@ -295,30 +325,87 @@ class AssetRepositoryMixin:
                         1 if asset.previewable else 0,
                         json.dumps(asset.metadata, ensure_ascii=False),
                     )
-                    for asset in logical_assets
-                ],
+                    for idx, asset in enumerate(logical_assets, start=1)
+                ),
             )
 
-            async with conn.execute(
-                "SELECT id, asset_key FROM logical_assets WHERE snapshot_id = ?",
-                (snapshot_id,),
-            ) as cur:
-                key_to_id = {str(r["asset_key"]): int(r["id"]) for r in await cur.fetchall()}
+            await conn.executemany(
+                """
+                INSERT INTO temp._staging_logical_asset_members (batch_seq, object_id, role)
+                VALUES (?, ?, ?)
+                """,
+                (
+                    (base_seq + idx, member.object_id, member.role)
+                    for idx, asset in enumerate(logical_assets, start=1)
+                    for member in asset.members
+                ),
+            )
 
-            member_rows = [
-                (key_to_id[asset.asset_key], member.object_id, member.role)
-                for asset in logical_assets
-                for member in asset.members
-            ]
-            if member_rows:
-                await conn.executemany(
-                    """
-                    INSERT INTO logical_asset_members (logical_asset_id, object_id, role)
-                    VALUES (?, ?, ?)
-                    ON CONFLICT (logical_asset_id, object_id, role) DO NOTHING
-                    """,
-                    member_rows,
+    async def commit_snapshot_index_staging(
+        self,
+        *,
+        snapshot_id: str,
+        plugin_id: str | None,
+    ) -> None:
+        """Atomically replaces a snapshot's container bindings and logical assets from TEMP staging tables."""
+        db_plugin_id = _plugin_id_to_db(plugin_id)
+        now_iso = datetime.now(UTC).isoformat()
+        async with self._lock, self._transaction() as conn:
+            await conn.execute("DELETE FROM snapshot_containers WHERE snapshot_id = ?", (snapshot_id,))
+            await conn.execute("DELETE FROM logical_assets WHERE snapshot_id = ?", (snapshot_id,))
+            await conn.execute(
+                "UPDATE snapshots SET indexed_plugin_id = ?, indexed_at = ? WHERE id = ?",
+                (db_plugin_id, now_iso, snapshot_id),
+            )
+            await conn.execute(
+                """
+                INSERT INTO snapshot_containers (snapshot_id, virtual_file_id, container_id)
+                SELECT ?, virtual_file_id, container_id
+                FROM temp._staging_snapshot_containers
+                """,
+                (snapshot_id,),
+            )
+            await conn.execute(
+                """
+                INSERT INTO logical_assets (
+                    snapshot_id, plugin_id, asset_key, asset_type, name,
+                    display_path, source_vpath, preview_mime, previewable, metadata_json
                 )
+                SELECT
+                    ?, ?, asset_key, asset_type, name,
+                    display_path, source_vpath, preview_mime, previewable, metadata_json
+                FROM temp._staging_logical_assets
+                ORDER BY batch_seq ASC
+                """,
+                (snapshot_id, db_plugin_id),
+            )
+            await conn.execute(
+                """
+                INSERT INTO logical_asset_members (logical_asset_id, object_id, role)
+                SELECT la.id, m.object_id, m.role
+                FROM temp._staging_logical_asset_members m
+                JOIN temp._staging_logical_assets s ON s.batch_seq = m.batch_seq
+                JOIN logical_assets la ON la.asset_key = s.asset_key
+                WHERE la.snapshot_id = ?
+                ON CONFLICT (logical_asset_id, object_id, role) DO NOTHING
+                """,
+                (snapshot_id,),
+            )
+
+    async def cleanup_snapshot_index_staging(self) -> None:
+        """Drops connection-local TEMP staging tables if present."""
+        async with self._lock:
+            try:
+                conn = self._require_conn()
+            except UniLoomError:
+                return
+            await self._drop_staging_tables(conn)
+
+    @staticmethod
+    async def _drop_staging_tables(conn: aiosqlite.Connection) -> None:
+        await conn.execute("DROP TABLE IF EXISTS temp._staging_logical_asset_members")
+        await conn.execute("DROP TABLE IF EXISTS temp._staging_logical_assets")
+        await conn.execute("DROP TABLE IF EXISTS temp._staging_snapshot_containers")
 
     async def list_containers(
         self,

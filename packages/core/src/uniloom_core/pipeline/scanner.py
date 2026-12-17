@@ -86,6 +86,7 @@ def _scan_mounts_sync(
     store: WorkspaceStore,
     mounts: list[MountConfig],
     report_progress: Callable[[str], object],
+    report_warning: Callable[[str], object],
 ) -> _CollectedScan:
     blobs_by_key: dict[tuple[str, str], LocalBlobInput] = {}
     files_by_path: dict[str, VirtualFileInput] = {}
@@ -100,13 +101,27 @@ def _scan_mounts_sync(
                 f"Mount directory does not exist: {root}",
                 details={"mount_id": mount.id, "path": str(root)},
             )
+        try:
+            with os.scandir(root):
+                pass
+        except OSError as exc:
+            raise UniLoomError(
+                ErrorCode.MOUNT_INVALID_PATH,
+                f"Mount directory is not readable: {root} ({exc})",
+                details={"mount_id": mount.id, "path": str(root), "reason": str(exc)},
+            ) from exc
 
         prefix = normalize_mount_point(mount.mount_point)
         if prefix:
             _set_folder(prefix, mount.priority, folders_by_path, files_by_path)
             _ensure_ancestors(prefix, mount.priority, folders_by_path, files_by_path)
 
-        for current_dir, dirnames, filenames in os.walk(root):
+        def _on_walk_error(exc: OSError, *, mount_root: Path = root) -> None:
+            target = exc.filename or str(mount_root)
+            logger.warning("Skipping unreadable directory '{}': {}", target, exc)
+            report_warning(f"Skipping unreadable directory '{target}': {exc}")
+
+        for current_dir, dirnames, filenames in os.walk(root, onerror=_on_walk_error):
             dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
 
             cur_path = Path(current_dir)
@@ -130,6 +145,7 @@ def _scan_mounts_sync(
                     stat = file_path.stat()
                 except OSError as exc:
                     logger.warning("Skipping unreadable file {}: {}", file_path, exc)
+                    report_warning(f"Skipping unreadable file '{file_path}': {exc}")
                     continue
 
                 rel_file = f"{rel_dir}/{filename}" if rel_dir else filename
@@ -183,6 +199,7 @@ async def scan_local_mounts(
         store,
         mounts,
         lambda msg: loop.call_soon_threadsafe(job_ctx.update_message, msg),
+        lambda msg: loop.call_soon_threadsafe(job_ctx.warn, msg),
     )
 
     total_entries = max(len(collected.entries), 1)

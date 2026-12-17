@@ -1,0 +1,21 @@
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[project]
+name = "uniloom-plugin-arknights"
+version = "1.0.0"
+description = "Official Arknights game adapter plugin for UniLoom"
+requires-python = ">=3.12,<4"
+dependencies = [
+    "Pillow>=13.0,<13.1",
+    "UnityPy>=1.25,<1.26",
+    "lz4>=4.4,<4.5",
+    "uniloom-core", # peer
+]
+
+[project.entry-points."uniloom.plugins"]
+arknights = "uniloom_plugin_arknights:ArknightsPlugin"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/uniloom_plugin_arknights"]

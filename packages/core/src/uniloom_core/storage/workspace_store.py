@@ -189,6 +189,15 @@ class WorkspaceStore:
                 f"Mount path does not exist or is not a directory: {data.path}",
                 details={"path": data.path, "resolved": str(resolved)},
             )
+        try:
+            with os.scandir(resolved):
+                pass
+        except OSError as exc:
+            raise UniLoomError(
+                ErrorCode.MOUNT_INVALID_PATH,
+                f"Mount directory is not readable: {data.path} ({exc})",
+                details={"path": data.path, "resolved": str(resolved), "reason": str(exc)},
+            ) from exc
 
         norm_mount_point = normalize_mount_point(data.mount_point)
         with self._lock:

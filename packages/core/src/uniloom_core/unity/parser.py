@@ -98,6 +98,75 @@ def infer_text_mime(raw_bytes: bytes, ext_hint: str, *, is_truncated: bool = Fal
     return "text/plain; charset=utf-8", ext_hint or ".txt", True
 
 
+def _resolve_pptr(
+    node: Any,
+    *,
+    source_cab: str,
+    externals: list[str],
+) -> tuple[str, int] | None:
+    if not isinstance(node, dict):
+        return None
+    raw_file_id = node.get("m_FileID")
+    raw_path_id = node.get("m_PathID")
+    if (
+        isinstance(raw_file_id, bool)
+        or isinstance(raw_path_id, bool)
+        or not isinstance(raw_file_id, int)
+        or not isinstance(raw_path_id, int)
+        or raw_path_id == 0
+    ):
+        return None
+    if raw_file_id == 0:
+        target_cab = source_cab
+    elif 1 <= raw_file_id <= len(externals):
+        target_cab = externals[raw_file_id - 1]
+    else:
+        return None
+    return (target_cab, raw_path_id) if target_cab else None
+
+
+def _extract_material_tex_envs(
+    tree: dict[str, Any],
+    *,
+    source_cab: str,
+    externals: list[str],
+) -> dict[str, dict[str, Any]]:
+    saved_props = tree.get("m_SavedProperties")
+    raw_envs = saved_props.get("m_TexEnvs") if isinstance(saved_props, dict) else None
+    if not isinstance(raw_envs, (list, tuple)):
+        return {}
+    tex_envs: dict[str, dict[str, Any]] = {}
+    for entry in raw_envs:
+        if isinstance(entry, (list, tuple)) and len(entry) == 2:
+            prop_name, env_val = entry
+        elif isinstance(entry, dict):
+            prop_name, env_val = entry.get("first"), entry.get("second")
+        else:
+            continue
+        if isinstance(prop_name, str) and prop_name and isinstance(env_val, dict):
+            resolved = _resolve_pptr(env_val.get("m_Texture"), source_cab=source_cab, externals=externals)
+            if resolved is not None:
+                tex_envs[prop_name] = {"cab_name": resolved[0], "path_id": resolved[1]}
+    return tex_envs
+
+
+def _extract_sprite_texture_refs(
+    tree: dict[str, Any],
+    *,
+    source_cab: str,
+    externals: list[str],
+) -> dict[str, dict[str, Any]]:
+    rd = tree.get("m_RD")
+    if not isinstance(rd, dict):
+        return {}
+    refs: dict[str, dict[str, Any]] = {}
+    for src_key, dst_key in (("texture", "texture"), ("alphaTexture", "alpha_texture")):
+        resolved = _resolve_pptr(rd.get(src_key), source_cab=source_cab, externals=externals)
+        if resolved is not None:
+            refs[dst_key] = {"cab_name": resolved[0], "path_id": resolved[1]}
+    return refs
+
+
 def _extract_pptr_edges(
     node: Any,
     *,
@@ -109,16 +178,10 @@ def _extract_pptr_edges(
 ) -> None:
     if isinstance(node, dict):
         if "m_FileID" in node and "m_PathID" in node and len(node) <= 3:
-            raw_file_id = node.get("m_FileID")
-            raw_path_id = node.get("m_PathID")
-            if isinstance(raw_file_id, int) and isinstance(raw_path_id, int) and raw_path_id != 0:
-                if raw_file_id == 0:
-                    target_cab = source_cab
-                elif 1 <= raw_file_id <= len(externals):
-                    target_cab = externals[raw_file_id - 1]
-                else:
-                    target_cab = ""
-                if target_cab and not (target_cab == source_cab and raw_path_id == source_path_id):
+            resolved = _resolve_pptr(node, source_cab=source_cab, externals=externals)
+            if resolved is not None:
+                target_cab, raw_path_id = resolved
+                if not (target_cab == source_cab and raw_path_id == source_path_id):
                     out.add((target_cab, raw_path_id, relation))
             return
 
@@ -338,24 +401,21 @@ def parse_unity_or_raw_container(vpath: str, data: bytes) -> ParsedContainerResu
             else:
                 obj_name = f"{class_name}_{path_id}"
 
-        parsed_objects.append(
-            ParsedObjectData(
-                cab_name=cab_name,
-                path_id=path_id,
-                class_name=class_name,
-                name=obj_name,
-                container_path=cpath,
-                byte_size=int(reader.byte_size),
-                metadata=metadata,
-            )
-        )
-
         if tree is not None and assets_file is not None:
             af_key = id(assets_file)
             externals = externals_cache.get(af_key)
             if externals is None:
                 externals = [normalize_cab_name(ext.path) for ext in assets_file.externals]
                 externals_cache[af_key] = externals
+            if class_name == "Material":
+                tex_envs = _extract_material_tex_envs(tree, source_cab=cab_name, externals=externals)
+                if tex_envs:
+                    metadata["tex_envs"] = tex_envs
+            elif class_name == "Sprite":
+                sprite_refs = _extract_sprite_texture_refs(tree, source_cab=cab_name, externals=externals)
+                if sprite_refs:
+                    metadata.update(sprite_refs)
+
             edges: set[tuple[str, int, str]] = set()
             _extract_pptr_edges(
                 tree,
@@ -374,6 +434,18 @@ def parse_unity_or_raw_container(vpath: str, data: bytes) -> ParsedContainerResu
                         relation=relation,
                     )
                 )
+
+        parsed_objects.append(
+            ParsedObjectData(
+                cab_name=cab_name,
+                path_id=path_id,
+                class_name=class_name,
+                name=obj_name,
+                container_path=cpath,
+                byte_size=int(reader.byte_size),
+                metadata=metadata,
+            )
+        )
 
     container_meta: dict[str, Any] = {
         "cab_names": sorted(cab_names),

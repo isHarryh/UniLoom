@@ -7,11 +7,13 @@ from __future__ import annotations
 import base64
 import json
 import threading
+from collections.abc import Callable
 from io import BytesIO
 from pathlib import Path
 from typing import Any
 
 import UnityPy
+from PIL import Image
 
 from uniloom_core.errors import ErrorCode, UniLoomError
 from uniloom_core.models.assets import AssetObjectRecord, LogicalAssetDetail
@@ -39,7 +41,8 @@ def _require_primary_object(asset: LogicalAssetDetail) -> AssetObjectRecord:
     )
 
 
-def _index_readers(env: UnityPy.Environment) -> dict[tuple[str, int], Any]:
+def index_unity_readers(env: UnityPy.Environment) -> dict[tuple[str, int], Any]:
+    """Indexes UnityPy object readers by normalized `(cab_name, path_id)` keys."""
     readers: dict[tuple[str, int], Any] = {}
     for reader in env.objects:
         assets_file = reader.assets_file
@@ -58,8 +61,8 @@ def _serialize_typetree_json(data: Any) -> bytes:
     return text.encode("utf-8", errors="replace")
 
 
-def _encode_png(obj: Any, asset_id: int) -> bytes:
-    image = obj.image
+def encode_png_image(image: Image.Image | None, asset_id: int) -> bytes:
+    """Encodes a Pillow image to PNG bytes, rejecting empty or missing images."""
     if image is None or image.width <= 0 or image.height <= 0:
         raise UniLoomError(
             ErrorCode.PREVIEW_UNSUPPORTED,
@@ -94,7 +97,7 @@ def _ensure_filename_extension(name: str, ext: str) -> str:
     return name
 
 
-def _decode_media_items(
+def decode_unity_media_items(
     reader: Any,
     primary: AssetObjectRecord,
     asset: LogicalAssetDetail,
@@ -102,7 +105,7 @@ def _decode_media_items(
     """Decodes an object into `(filename, media_type, payload_bytes)` tuples."""
     cls = primary.class_name
     if cls in {"Texture2D", "Sprite"}:
-        return [(f"{asset.name}.png", "image/png", _encode_png(reader.read(), asset.id))]
+        return [(f"{asset.name}.png", "image/png", encode_png_image(reader.read().image, asset.id))]
 
     if cls == "AudioClip":
         samples = _extract_audio_samples(reader.read(), asset)
@@ -145,7 +148,7 @@ def render_unity_preview(vpath: str, data: bytes, asset: LogicalAssetDetail) -> 
         )
 
     env = UnityPy.load(data)
-    readers = _index_readers(env)
+    readers = index_unity_readers(env)
     reader = readers.get((primary.cab_name, primary.path_id))
     if reader is None:
         raise UniLoomError(
@@ -154,7 +157,7 @@ def render_unity_preview(vpath: str, data: bytes, asset: LogicalAssetDetail) -> 
             details={"cab_name": primary.cab_name, "path_id": primary.path_id},
         )
 
-    filename, media_type, payload = _decode_media_items(reader, primary, asset)[0]
+    filename, media_type, payload = decode_unity_media_items(reader, primary, asset)[0]
     return PreviewPayload(data=payload, media_type=media_type, filename=filename)
 
 
@@ -162,6 +165,11 @@ def extract_unity_export_batch(
     vpath: str,
     data: bytes,
     assets: list[LogicalAssetDetail],
+    *,
+    custom_extractor: Callable[
+        [dict[tuple[str, int], Any], LogicalAssetDetail, AssetObjectRecord], list[ExportItem] | None
+    ]
+    | None = None,
 ) -> list[AssetExportOutcome]:
     """Loads the container once and extracts decoded export items for every requested asset."""
     outcomes: list[AssetExportOutcome] = []
@@ -193,20 +201,26 @@ def extract_unity_export_batch(
         return outcomes
 
     env = UnityPy.load(data)
-    readers = _index_readers(env)
+    readers = index_unity_readers(env)
 
     for asset, primary in unity_assets:
-        reader = readers.get((primary.cab_name, primary.path_id))
-        if reader is None:
-            outcomes.append(
-                AssetExportOutcome(
-                    asset_id=asset.id,
-                    error=f"Object ({primary.cab_name}, {primary.path_id}) not found in container '{vpath}'",
-                )
-            )
-            continue
         try:
-            decoded = _decode_media_items(reader, primary, asset)
+            if custom_extractor is not None:
+                custom_items = custom_extractor(readers, asset, primary)
+                if custom_items is not None:
+                    outcomes.append(AssetExportOutcome(asset_id=asset.id, items=custom_items))
+                    continue
+
+            reader = readers.get((primary.cab_name, primary.path_id))
+            if reader is None:
+                outcomes.append(
+                    AssetExportOutcome(
+                        asset_id=asset.id,
+                        error=f"Object ({primary.cab_name}, {primary.path_id}) not found in container '{vpath}'",
+                    )
+                )
+                continue
+            decoded = decode_unity_media_items(reader, primary, asset)
             outcomes.append(
                 AssetExportOutcome(
                     asset_id=asset.id,

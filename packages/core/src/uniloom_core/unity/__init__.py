@@ -4,7 +4,13 @@
 
 from uniloom_core.unity.assembler import assemble_single_object_assets
 from uniloom_core.unity.handler import DefaultUnityHandler
-from uniloom_core.unity.media import extract_unity_export_batch, render_unity_preview
+from uniloom_core.unity.media import (
+    decode_unity_media_items,
+    encode_png_image,
+    extract_unity_export_batch,
+    index_unity_readers,
+    render_unity_preview,
+)
 from uniloom_core.unity.parser import (
     decode_text_bytes,
     infer_text_mime,
@@ -17,7 +23,10 @@ __all__ = [
     "DefaultUnityHandler",
     "assemble_single_object_assets",
     "decode_text_bytes",
+    "decode_unity_media_items",
+    "encode_png_image",
     "extract_unity_export_batch",
+    "index_unity_readers",
     "infer_text_mime",
     "is_unity_container",
     "normalize_cab_name",

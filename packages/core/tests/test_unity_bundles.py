@@ -212,6 +212,23 @@ async def test_cross_bundle_pptr_dependencies(tmp_path: Path, bundles_root: Path
         mat_obj = mat_objects.items[0]
         shared_tex_obj = tex_objects.items[0]
         assert shared_tex_obj.container_path == "assets/uniloomfixtures/textures/shared_albedo.png"
+        assert mat_obj.metadata["tex_envs"]["_MainTex"] == {
+            "cab_name": shared_tex_obj.cab_name,
+            "path_id": shared_tex_obj.path_id,
+        }
+
+        sprite_objects = await ctx.assets.list_objects(
+            ws.id, AssetObjectListInput(class_name="Sprite", query="icon_single", limit=20)
+        )
+        icon_tex_objects = await ctx.assets.list_objects(
+            ws.id, AssetObjectListInput(class_name="Texture2D", query="icon_single", limit=20)
+        )
+        assert len(sprite_objects.items) == 1
+        assert len(icon_tex_objects.items) == 1
+        assert sprite_objects.items[0].metadata["texture"] == {
+            "cab_name": icon_tex_objects.items[0].cab_name,
+            "path_id": icon_tex_objects.items[0].path_id,
+        }
 
         mat_deps = await ctx.assets.get_object_dependencies(ws.id, mat_obj.id)
         assert any(
